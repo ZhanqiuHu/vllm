@@ -2607,8 +2607,6 @@ def test_mixed_memory_local_descriptors_split_by_memory_type():
     stage.layers = ["dram", "vram"]
     stage.pairs = region_pairs_by_index(2)
     stage.region_num_blocks = [2, 2]
-    worker._remote_block_splits = {}
-    worker._local_desc_lists = {}
     worker.nixl_wrapper = MagicMock()
     worker.nixl_wrapper.prep_xfer_dlist.side_effect = [11, 22, 33]
     remote = SimpleNamespace(

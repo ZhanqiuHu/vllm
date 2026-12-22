@@ -480,10 +480,8 @@ class _StubWriterWorker(NixlPushConnectorWorker):
         w._reqs_to_process = set()
         w._reqs_to_send = {}
         w._remote_stages = {}
-        w._local_desc_lists = {}
         w._physical_blocks_per_group = [1]
         w._remote_physical_blocks_per_group = {}
-        w._remote_block_splits = {}
         w._push_senders = defaultdict(dict)
         w._expired_send_reqs = set()
         w.consumer_notification_counts_by_req = defaultdict(int)
@@ -1331,10 +1329,6 @@ class TestPushWriterNotifs:
         request_id = self._make_sending_req(w)
         assert isinstance(w.transfer_topo, MagicMock)
         w.transfer_topo.block_size_ratio.return_value = 1
-        w._apply_prefix_caching = MagicMock(  # type: ignore[method-assign]
-            return_value=([[1]], [[1]])
-        )
-        w._compute_desc_ids = MagicMock(return_value=([0], [0]))  # type: ignore[method-assign]
         stage = remote_stage(w, w.engine_id)
         stage.prepared = IdentityExchange()
         stage.local_descs = MagicMock(handle=1)

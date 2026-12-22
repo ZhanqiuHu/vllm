@@ -130,7 +130,6 @@ def _worker(
     worker.dcp_size = dcp_size
     worker.dcp_rank = tp_rank % dcp_size
     worker.source_ranks = {}
-    worker._remote_block_splits = {}
     worker.kv_cache_layout = "LBHNC"
     worker.use_host_buffer = False
     worker._test_layers = layers  # type: ignore[attr-defined]
@@ -492,7 +491,6 @@ def _prep(
     # Placements carry addresses, so rebuild them now the caches have one.
     worker._component_placements = {}
     fake_local_component_placements(worker)
-    worker._local_desc_lists = {}
     worker.nixl_memory_type = "VRAM"
     stage = remote_stage(worker, _ENGINE)
     stage.region_num_blocks = [8] * num_layers

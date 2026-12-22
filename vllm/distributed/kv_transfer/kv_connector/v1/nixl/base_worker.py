@@ -350,6 +350,7 @@ class NixlBaseConnectorWorker:
         those two descriptions, not cases here.
         """
         assert meta.remote is not None and stage.prepared is not None
+        assert self.transfer_topo is not None
         peer_info = self.transfer_topo.get_engine_info(meta.remote.engine_id)
         peer_groups = self.remote_group_ids[meta.remote.engine_id]
         computed = meta.local_num_computed_blocks
@@ -2183,6 +2184,8 @@ class NixlBaseConnectorWorker:
                 f"engine {engine_id} holds none of the components of this "
                 f"stage's layers {sorted(stage.layers)[:4]}"
             )
+        assert self.transfer_topo is not None
+        peer_info = self.transfer_topo.get_engine_info(engine_id)
         prepared = prepare_exchange(
             local_placements=self._component_placements,
             peer_placements=peer_placements,
@@ -2190,14 +2193,10 @@ class NixlBaseConnectorWorker:
             group_of_layer=self.kv_cache_config.transfer_group_index_by_layer,
             local_tensor_parallel_size=self.transfer_tp_size,
             local_tensor_parallel_rank=self.transfer_tp_rank,
-            peer_tensor_parallel_size=self.transfer_topo.get_engine_info(
-                engine_id
-            ).remote_tp_size,
+            peer_tensor_parallel_size=peer_info.remote_tp_size,
             device_id=self.device_id,
             receiving=self._TRANSFER_MODE == "pull",
-            peer_decode_context_parallel_size=self.transfer_topo.get_engine_info(
-                engine_id
-            ).remote_dcp_size,
+            peer_decode_context_parallel_size=peer_info.remote_dcp_size,
             local_decode_context_parallel_rank=self.dcp_rank,
             local_decode_context_parallel_size=self.dcp_size,
         )
