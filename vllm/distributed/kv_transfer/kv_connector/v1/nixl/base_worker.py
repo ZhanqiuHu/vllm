@@ -1039,9 +1039,6 @@ class NixlBaseConnectorWorker:
         # Keep heartbeat handshakes notif-only.
         self._hb_handshake_notif_only = False
 
-        # Local desc lists, keyed by the byte ranges they hold so stages
-        # moving the same ranges share one.
-        self._local_desc_lists: dict[tuple, _LocalDescs] = {}
         # Push decode side: per engine and PP stage, the ranks pushing here.
         self._push_senders = defaultdict[EngineId, dict[int, int]](dict)
 
@@ -3178,8 +3175,7 @@ class NixlBaseConnectorWorker:
 
         # Notif-only engines (push-mode D side) have no stages.
         for stage in self._remote_stages.pop(engine_id, {}).values():
-            for handle in stage.xfer_side_handles.values():
-                self.nixl_wrapper.release_dlist_handle(handle)
+            self._release_stage_handles(stage)
         # Pop under the handshake lock; NIXL teardown stays outside it.
         with self._handshake_lock:
             agents = self._remote_agents.pop(engine_id)
@@ -3220,13 +3216,26 @@ class NixlBaseConnectorWorker:
             self.shutdown()
 
     def _release_local_xfer_handles(self) -> None:
-        try:
-            for descs in self._local_desc_lists.values():
-                for handle in (descs.handle, descs.dram_handle):
-                    if handle is not None:
-                        self.nixl_wrapper.release_dlist_handle(handle)
-        finally:
-            self._local_desc_lists.clear()
+        """Release every stage's own side of its prepared descriptors."""
+        for stages in self._remote_stages.values():
+            for stage in stages.values():
+                self._release_stage_handles(stage, peer=False)
+
+    def _release_stage_handles(self, stage: _RemoteStage, *, peer: bool = True) -> None:
+        """Give back the NIXL descriptor lists a stage holds.
+
+        Our own list is registered once per stage, so it is released with
+        the stage rather than per peer rank.
+        """
+        if peer:
+            for handle in stage.xfer_side_handles.values():
+                self.nixl_wrapper.release_dlist_handle(handle)
+            stage.xfer_side_handles = {}
+        descs, stage.local_descs = stage.local_descs, None
+        if descs is not None:
+            for handle in (descs.handle, descs.dram_handle):
+                if handle is not None:
+                    self.nixl_wrapper.release_dlist_handle(handle)
 
     def _finish_shutdown(self) -> None:
         self._recving_transfers.clear()

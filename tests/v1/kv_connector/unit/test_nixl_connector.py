@@ -3218,12 +3218,12 @@ def test_shutdown_cleans_up_resources(default_vllm_config, dist_init):
         patch.object(nixl_wrapper, "deregister_memory") as mock_dereg,
     ):
         worker._recving_transfers = {"req1": [123]}
-        # Local desc lists prepared for remote engines, one with a host part.
-        worker._local_desc_lists = {
-            ("a",): _LocalDescs(455, {}),
-            ("b",): _LocalDescs(456, {}, dram_handle=457),
-        }
-        remote_stage(worker, "engine1").xfer_side_handles = {0: 789}
+        # Each stage owns the descriptors it registered: ours, which may
+        # have a host part, and one list per peer rank.
+        remote_stage(worker, "engine0").local_descs = _LocalDescs(455, {})
+        stage = remote_stage(worker, "engine1")
+        stage.local_descs = _LocalDescs(456, {}, dram_handle=457)
+        stage.xfer_side_handles = {0: 789}
         worker._remote_agents = {"engine1": {(0, 0): "agent1"}}
         # _cleanup_remote_engine (called by shutdown) also clears these:
         worker.kv_caches_base_addr["engine1"] = {0: [0xABC]}
@@ -3725,16 +3725,28 @@ class TestPeerReplacement:
         assert self.worker.get_transfer_results().finished_sending == {"sent"}
         assert not self.worker.get_transfer_results().finished_sending
 
+    def _released(self):
+        """Descriptor lists given back to NIXL so far."""
+        return {c.args[0] for c in self.transport.release_dlist_handle.call_args_list}
+
+    def _stage_handles(self, engine_id):
+        """Every list a stage holds: the peer's, and our own side of it."""
+        stage = remote_stage(self.worker, engine_id)
+        own = stage.local_descs
+        return set(stage.xfer_side_handles.values()) | {
+            h for h in (own.handle, own.dram_handle) if own and h is not None
+        }
+
     def test_cleans_old_peer_after_confirmed_handshake(self):
         self._connect("healthy", host="other-host")
-        old_handle = remote_stage(self.worker, "old").xfer_side_handles[0]
+        old_handles = self._stage_handles("old")
         self.worker.start_load_kv(self._request())
         self._results()
         self.transport.remove_remote_agent.assert_not_called()
 
         self._connect()
         self._results()
-        self.transport.release_dlist_handle.assert_called_once_with(old_handle)
+        assert self._released() == old_handles
         self.transport.remove_remote_agent.assert_called_once_with("old")
         assert set(self.worker._remote_agents) == {"new", "healthy"}
         assert self.worker._engine_by_address == {
@@ -3866,7 +3878,8 @@ class TestPeerReplacement:
         assert result.finished_recving == result.failed_recving == {"old-req"}
         assert self.worker.get_block_ids_with_load_errors() == {1}
         assert ("old" not in self.worker._remote_agents) is (missing is True)
-        assert self.transport.release_dlist_handle.call_count == (missing is True)
+        # Evicting a stage gives back the peer's list and our own.
+        assert bool(self._released()) is (missing is True)
 
     @pytest.mark.parametrize("disconnected", [False, True])
     def test_lost_connection_invalidates_peer_with_metadata(
@@ -3893,7 +3906,7 @@ class TestPeerReplacement:
         result = self._results()
         assert result.finished_recving == result.failed_recving == {"old-req"}
         assert ("old" not in self.worker._remote_agents) is disconnected
-        assert self.transport.release_dlist_handle.call_count == disconnected
+        assert bool(self._released()) is disconnected
         if disconnected:
             self.transport.remove_remote_agent.assert_called_once_with("old")
 
@@ -3901,10 +3914,10 @@ class TestPeerReplacement:
     def test_recovery_rehandshakes_same_id_with_fresh_descriptors(
         self, handshake_fails
     ):
-        old_handle = remote_stage(self.worker, "old").xfer_side_handles[0]
+        old_handles = self._stage_handles("old")
         self._fail_old_peer()
         self._results()
-        self.transport.release_dlist_handle.assert_called_once_with(old_handle)
+        assert self._released() == old_handles
         assert not self.worker._engine_by_address
         with pytest.raises(KeyError):
             self.worker.transfer_topo.get_engine_info("old")
@@ -3924,14 +3937,14 @@ class TestPeerReplacement:
 
         self._connect("old")
         fresh_handle = remote_stage(self.worker, "old").xfer_side_handles[0]
-        assert fresh_handle != old_handle
+        assert fresh_handle not in old_handles
         assert self.worker._engine_by_address == {("localhost", 1234): "old"}
         self.transport.check_xfer_state.return_value = "DONE"
         self.worker.start_load_kv(NixlConnectorMetadata())
         assert self.transport.make_prepped_xfer.call_args.args[3] == fresh_handle
         result = self._results()
         assert result.finished_recving == {"next"} and not result.failed_recving
-        self.transport.release_dlist_handle.assert_called_once_with(old_handle)
+        assert self._released() == old_handles
 
     def test_recovery_drains_reads_and_rejects_new_ones_without_harming_other_peers(
         self,
@@ -3946,7 +3959,7 @@ class TestPeerReplacement:
         self.transport.check_xfer_state.side_effect = lambda h: (
             "ERR" if h == 10 else "PROC"
         )
-        old_handle = remote_stage(self.worker, "old").xfer_side_handles[0]
+        old_handles = self._stage_handles("old")
 
         result = self._results()
         assert not result.finished_recving and not result.failed_recving
@@ -3964,10 +3977,11 @@ class TestPeerReplacement:
         assert set(self.worker._remote_agents) == {"healthy"}
         assert self.worker._recving_transfers == {"healthy-req": [12]}
         self.transport.remove_remote_agent.assert_called_once_with("old")
+        # The stage's lists go back only after its last read has drained.
         calls = self.transport.mock_calls
-        assert calls.index(call.release_xfer_handle(11)) < calls.index(
-            call.release_dlist_handle(old_handle)
-        )
+        assert max(
+            calls.index(call.release_dlist_handle(h)) for h in old_handles
+        ) > calls.index(call.release_xfer_handle(11))
 
     def test_repeated_invalidation_backs_off_before_rehandshake(self):
         # A peer that is invalidated again soon after recovery (eg a persistent
