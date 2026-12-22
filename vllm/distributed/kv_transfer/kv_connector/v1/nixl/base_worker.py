@@ -1343,19 +1343,30 @@ class NixlBaseConnectorWorker:
         and how many of the stage's ranks push to this one.
         """
         assert self.transfer_topo is not None
-        # How many of the peer's ranks send to this one: the ranks its
-        # shards of our components land on.
+        # How many of the peer's ranks send to this one. Asked from the
+        # sender's side, because that is the side whose answer differs: a
+        # receiver takes a replicated component from one rank, while every
+        # rank holding a copy writes it.
         peer_placements = deserialize_placements(metadata.component_placements)
-        senders = {
-            exchange.peer_tensor_parallel_rank
+        shared = [
+            (here.shards, there.shards)
             for key, here in self._component_placements.items()
             if (there := peer_placements.get(key)) is not None
-            for exchange in plan_shard_exchange(
-                local_shards_per_rank=here.shards,
-                local_tensor_parallel_size=self.transfer_tp_size,
-                local_tensor_parallel_rank=self.transfer_tp_rank,
-                peer_shards_per_rank=there.shards,
-                peer_tensor_parallel_size=remote_tp_size,
+        ]
+        senders = {
+            peer_rank
+            for peer_rank in range(remote_tp_size)
+            for mine, theirs in shared
+            if any(
+                exchange.peer_tensor_parallel_rank == self.transfer_tp_rank
+                for exchange in plan_shard_exchange(
+                    local_shards_per_rank=theirs,
+                    local_tensor_parallel_size=remote_tp_size,
+                    local_tensor_parallel_rank=peer_rank,
+                    peer_shards_per_rank=mine,
+                    peer_tensor_parallel_size=self.transfer_tp_size,
+                    receiving=False,
+                )
             )
         }
         self._push_senders[metadata.engine_id][remote_pp_rank] = len(senders)

@@ -20,6 +20,7 @@ import torch
 from tests.v1.kv_connector.unit.utils import (
     desc_ids_for,
     fake_local_component_placements,
+    fake_remote_component_placements,
     remote_layer_spec,
     remote_stage,
 )
@@ -126,6 +127,8 @@ def _worker(
     worker._group_spec_types = tuple(
         type(spec) for spec in worker._layer_specs.values()
     )
+    worker.dcp_size = dcp_size
+    worker.dcp_rank = tp_rank % dcp_size
     worker.source_ranks = {}
     worker._remote_block_splits = {}
     worker.kv_cache_layout = "LBHNC"
@@ -590,7 +593,10 @@ def test_push_decode_waits_for_the_ranks_writing_it(layers, p_tp, d_tp):
         worker = _worker(d_rank, d_tp, layers)
         worker.nixl_wrapper = MagicMock()
         worker._push_senders = defaultdict(dict)
-        worker._add_notif_only_remote_agent(_remote_meta(worker, p_tp), 0, p_tp)
+        meta = _remote_meta(worker, p_tp)
+        fake_local_component_placements(worker)
+        fake_remote_component_placements(worker, meta, p_tp)
+        worker._add_notif_only_remote_agent(meta, 0, p_tp)
         assert worker._push_senders[_ENGINE] == {0: writes[d_rank]}
 
 

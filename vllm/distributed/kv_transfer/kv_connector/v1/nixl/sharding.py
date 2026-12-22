@@ -67,6 +67,16 @@ def plan_shard_exchange(
     """
     if min(local_shards_per_rank, peer_shards_per_rank) < 1:
         raise ValueError("a component must have at least one shard")
+    if not receiving and (
+        peer_decode_context_parallel_size != local_decode_context_parallel_size
+    ):
+        # A sender pairs the two sides' block lists in order, which only
+        # names the same positions when both stripe their blocks alike.
+        raise NotImplementedError(
+            f"Pushing from DCP size {local_decode_context_parallel_size} to "
+            f"another DCP size ({peer_decode_context_parallel_size}) would "
+            "pair blocks that hold different positions."
+        )
     piece = gcd(local_shards_per_rank, peer_shards_per_rank)
     local_pieces_per_rank = local_shards_per_rank // piece
     peer_pieces_per_rank = peer_shards_per_rank // piece
@@ -74,10 +84,12 @@ def plan_shard_exchange(
     peer_total = peer_tensor_parallel_size * peer_pieces_per_rank
 
     if local_total != peer_total:
+        # The side counting more pieces is the one replicating: its surplus
+        # pieces are copies of the other side's, not extra content.
         replicating, pieces = (
-            ("peer", peer_pieces_per_rank)
+            ("local", local_pieces_per_rank)
             if local_total > peer_total
-            else ("local", local_pieces_per_rank)
+            else ("peer", peer_pieces_per_rank)
         )
         if pieces != 1:
             raise ValueError(
