@@ -283,6 +283,9 @@ class NixlBaseConnectorWorker:
     transfer_tp_size: int
     transfer_tp_rank: int
     _group_spec_types: tuple[type[KVCacheSpec], ...]
+    # Where every component's bytes are, rebuilt on each registration. The
+    # empty default lets a worker be inspected before it has registered.
+    _component_placements: Mapping[tuple[str, str], ComponentPlacement] = {}
     _group_positions: tuple[int, ...]
     _group_dcp_sharded: tuple[bool, ...]
     block_len_per_layer: list[int]

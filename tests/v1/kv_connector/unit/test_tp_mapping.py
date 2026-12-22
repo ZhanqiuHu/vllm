@@ -17,6 +17,10 @@ import numpy as np
 import pytest
 import torch
 
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.transfer_ir import (
+    PositionMap,
+    pair_positions,
+)
 from tests.v1.kv_connector.unit.utils import (
     pair_groups,
     pair_locals,
@@ -174,21 +178,46 @@ def _map(
     remote_dcp_size: int = 1,
     block_size_ratio: int = 1,
 ) -> tuple[int, ...]:
-    """Map `worker` to a remote at `remote_tp_size` holding the same
-    layers, as the handshake does, and return the ranks it reads from."""
-    num_layers = len(worker.region_members)
-    stage = remote_stage(worker, _ENGINE)
-    stage.pairs = pairs = region_pairs_by_index(num_layers, range(num_layers))
-    stage.byte_ranges = ranges = worker._tp_byte_ranges(
-        _remote_meta(worker, remote_tp_size, 4 // block_size_ratio),
-        list(zip(pair_locals(pairs), pair_groups(pairs))),
-        remote_tp_size,
-        remote_dcp_size,
-        receiving=worker._TRANSFER_MODE == "pull",
+    """The peer ranks `worker` exchanges with, at `remote_tp_size`.
+
+    Shard pairing is a property of the two sides' declarations and their TP
+    sizes, so it is asked of `plan_shard_exchange` directly rather than
+    recovered from byte ranges.
+    """
+    from tests.v1.kv_connector.unit.utils import (
+        fake_local_component_placements,
+        fake_remote_component_placements,
     )
-    # One cache group per layer.
-    worker.source_ranks[_ENGINE] = [tuple(sorted(r)) for r in ranges]
-    return tuple(sorted(set().union(*ranges)))
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.placement import (
+        deserialize_placements,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.sharding import (
+        plan_shard_exchange,
+    )
+
+    fake_local_component_placements(worker)
+    meta = _remote_meta(worker, remote_tp_size, 4 // block_size_ratio)
+    fake_remote_component_placements(worker, meta, remote_tp_size)
+    peer = deserialize_placements(meta.component_placements)
+
+    ranks: set[int] = set()
+    for key, here in worker._component_placements.items():
+        there = peer.get(key)
+        if there is None:
+            continue
+        for exchange in plan_shard_exchange(
+            local_shards_per_rank=here.shards,
+            local_tensor_parallel_size=worker.transfer_tp_size,
+            local_tensor_parallel_rank=worker.transfer_tp_rank,
+            peer_shards_per_rank=there.shards,
+            peer_tensor_parallel_size=remote_tp_size,
+            receiving=worker._TRANSFER_MODE == "pull",
+        ):
+            ranks.add(exchange.peer_tensor_parallel_rank)
+    worker.source_ranks[_ENGINE] = [
+        tuple(sorted(ranks)) for _ in worker._group_spec_types
+    ]
+    return tuple(sorted(ranks))
 
 
 _GQA = {"model.layers.0.self_attn": 8}
@@ -333,16 +362,38 @@ def test_pull_reads_each_block_once_from_a_rank_holding_it(
 
         read: Counter[int] = Counter()
         for remote_rank in _map(worker, remote_tp_size, remote_dcp_size):
-            local, remote, _ = worker._pair_blocks(
-                _ENGINE,
-                remote_rank,
-                0,
-                list(local_ids),
-                0,
-                list(range(100, 100 + num_remote_ids)),
-                # Without DCP the pull counts back from the last token.
-                num_computed_blocks=num_computed_blocks if dcp_active else None,
+            # Each side says where its blocks sit in the request; pairing
+            # walks positions. One position to a block here, so a slot is
+            # a block.
+            ours = PositionMap.for_slots(
+                units=1,
+                dcp_sharded=True,
+                count=len(list(local_ids)),
+                # Under DCP the prefix count fixes where our blocks sit.
+                # Without it both lists end at the same token, so the start
+                # follows from their lengths.
+                first_block=(
+                    num_computed_blocks
+                    if dcp_active
+                    else max(0, num_remote_ids - len(list(local_ids)))
+                ),
+                dcp_size=dcp_size,
+                dcp_rank=worker.dcp_rank,
             )
+            theirs = PositionMap.for_slots(
+                units=1,
+                dcp_sharded=True,
+                count=num_remote_ids,
+                dcp_size=remote_dcp_size,
+                dcp_rank=remote_rank % remote_dcp_size,
+            )
+            paired = pair_positions(
+                ours,
+                theirs,
+                range(max(ours.start, theirs.start), min(ours.stop, theirs.stop)),
+            )
+            local = [list(local_ids)[run.local_slot] for run in paired]
+            remote = [100 + run.remote_slot for run in paired]
             positions = [worker.dcp_rank + i * dcp_size for i in local]
             assert positions == [
                 remote_rank % remote_dcp_size + (i - 100) * remote_dcp_size
@@ -388,7 +439,9 @@ def _prep(worker: NixlConnectorWorker, remote_tp_size: int) -> _DescLists:
     stage.region_num_blocks = [8] * num_layers
     meta = _remote_meta(worker, remote_tp_size)
     for rank in range(remote_tp_size):
-        worker._prep_descs(meta, rank, "remote-agent", 1, stage)
+        worker._prepare_exchange_with(
+        meta.engine_id, meta, rank, "remote-agent", stage
+    )
     return worker.nixl_wrapper
 
 

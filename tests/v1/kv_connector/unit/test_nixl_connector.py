@@ -2537,7 +2537,9 @@ def test_mixed_memory_local_descriptors_split_by_memory_type():
         device_id=0,
     )
 
-    worker._prep_descs(remote, 0, "P-agent", 1, stage)
+    worker._prepare_exchange_with(
+        remote.engine_id, remote, 0, "P-agent", stage
+    )
 
     descs = stage.local_descs
     assert descs is not None

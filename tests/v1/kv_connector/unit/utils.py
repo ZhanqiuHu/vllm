@@ -1469,3 +1469,68 @@ def resolve_desc_by_placement(addr, length, placements, block_ids_by_group,
                         min(covered, placement.positions - position),
                     )
     return None
+
+
+def fake_local_component_placements(worker) -> None:
+    """Give `worker` the placements its own registration would build.
+
+    For tests that construct a worker without allocating caches: the specs
+    and per-layer block lengths are already there, so the geometry follows
+    from them.
+    """
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.placement import (
+        ComponentPlacement,
+        SequenceAxes,
+    )
+    from vllm.v1.kv_cache_interface import ComponentMeta, KVCacheLayout
+
+    if getattr(worker, "_component_placements", None):
+        return
+    layout = KVCacheLayout[getattr(worker, "kv_cache_layout", "LBHNC")].layer_view_order
+    group_of_layer = worker.kv_cache_config.transfer_group_index_by_layer
+    placements = {}
+    bases = (
+        getattr(worker, "kv_caches_base_addr", {})
+        .get(getattr(worker, "engine_id", None), {})
+        .get(getattr(worker, "tp_rank", 0), [])
+    )
+    lens = getattr(worker, "block_len_per_layer", [])
+    strides = getattr(worker, "block_stride_per_layer", [])
+    counts = getattr(worker, "region_num_blocks", [])
+    for region, layer_names in enumerate(worker.region_members):
+        # Tests that never allocated memory still have a layout; stand in
+        # with evenly spaced pages so the geometry is self-consistent.
+        block_len = lens[region] if region < len(lens) else 128
+        stride = strides[region] if region < len(strides) else block_len
+        blocks = counts[region] if region < len(counts) else 8
+        base = bases[region] if region < len(bases) else region * stride * blocks
+        for layer in layer_names:
+            spec = worker._layer_specs.get(layer)
+            if spec is None:
+                continue
+            ppg = getattr(worker, "_physical_blocks_per_group", [])
+            g = group_of_layer[layer]
+            rows = ppg[g] if g < len(ppg) else 1
+            tokens = max(1, spec.block_size // rows)
+            block = _one_block_view(spec, block_len, layout, tokens)
+            for name, view in spec.slice_for_tp_transfer(block).items():
+                axes = (((rows, stride),) if rows > 1 else ()) + (
+                    (view.shape[2], view.stride(2)),
+                )
+                placements[layer, name] = ComponentPlacement(
+                    meta=ComponentMeta(name, view[:1]),
+                    sequence=SequenceAxes(axes),
+                    base_addr=base + view.storage_offset(),
+                    block_stride=stride * rows,
+                    num_blocks=max(1, blocks // rows),
+                    device_id=0,
+                    mem_type=(
+                        getattr(worker, "region_mem_types", [])[region]
+                        if region < len(getattr(worker, "region_mem_types", []))
+                        else "VRAM"
+                    ),
+                    row_base_addr=base,
+                    row_bytes=block_len,
+                    row_stride=stride,
+                )
+    worker._component_placements = placements
