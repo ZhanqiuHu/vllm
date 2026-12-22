@@ -31,7 +31,6 @@ from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     contiguous_byte_ranges,
     pair_shards,
-    serialize_layer_meta_tensors,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
@@ -1314,6 +1313,15 @@ def _one_block_view(spec, block_len, layout, tokens):
     return block.as_strided(shape, (block_len, *block.stride()[1:]))
 
 
+def _regions_differ(meta) -> bool:
+    """Whether the peer's regions hold different numbers of blocks.
+
+    When they do, its per-region counts are the only truth; when they agree,
+    the engine-wide count is what every region's block table indexes.
+    """
+    return len(set(meta.region_num_blocks or ())) > 1
+
+
 def fake_remote_component_placements(worker, meta, remote_tp_size: int) -> None:
     """Give `meta` the placements a peer would advertise, where it has none.
 
@@ -1321,7 +1329,6 @@ def fake_remote_component_placements(worker, meta, remote_tp_size: int) -> None:
     the peer's own registration would, rather than from byte arithmetic over
     the advertised arrays. Same components, same meaning, its own geometry.
     """
-    from vllm.distributed.kv_transfer.kv_connector.utils import TransferTopology
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
         _is_ssm_spec,
     )
@@ -1333,16 +1340,8 @@ def fake_remote_component_placements(worker, meta, remote_tp_size: int) -> None:
     if meta.component_placements:
         return
     layout = KVCacheLayout[meta.kv_cache_layout].layer_view_order
-    ratio = 1
-    if isinstance(worker.transfer_topo, TransferTopology):
-        ratio = worker.transfer_topo.block_size_ratio(meta.block_size)
     heads = getattr(worker, "_fake_remote_kv_heads", {}).get(meta.engine_id, {})
     group_of_layer = worker.kv_cache_config.transfer_group_index_by_layer
-    region_of_layer = {
-        name: region
-        for region, names in enumerate(meta.region_members or [])
-        for name in names
-    }
 
     placements = []
     for region, layer_names in enumerate(meta.region_members or []):
@@ -1399,10 +1398,23 @@ def fake_remote_component_placements(worker, meta, remote_tp_size: int) -> None:
                         base_addr=meta.kv_caches_base_addr[region]
                         + view.storage_offset(),
                         block_stride=sub_stride * sub_arrays,
-                        num_blocks=max(1, meta.num_blocks // sub_arrays),
+                        # A peer advertises one block count per region when
+                        # its regions differ, and an engine-wide one
+                        # otherwise.
+                        num_blocks=max(
+                            1,
+                            (meta.region_num_blocks or [meta.num_blocks])[
+                                min(region, len(meta.region_num_blocks or [1]) - 1)
+                            ]
+                            // sub_arrays,
+                        )
+                        if _regions_differ(meta)
+                        else max(1, meta.num_blocks // sub_arrays),
                         device_id=meta.device_id,
-                        mem_type="DRAM" if meta.region_mem_types and
-                        meta.region_mem_types[region] == "DRAM" else "VRAM",
+                        mem_type="DRAM"
+                        if meta.region_mem_types
+                        and meta.region_mem_types[region] == "DRAM"
+                        else "VRAM",
                         row_base_addr=meta.kv_caches_base_addr[region],
                         row_bytes=meta.block_lens[region],
                         row_stride=sub_stride,
@@ -1428,8 +1440,14 @@ def desc_ids_for(worker, stage, peer_rank, local_block_ids, peer_block_ids):
     return request_indices(stage.prepared, peer_rank, runs)
 
 
-def resolve_desc_by_placement(addr, length, placements, block_ids_by_group,
-                              group_of_layer, first_block_by_group=None):
+def resolve_desc_by_placement(
+    addr,
+    length,
+    placements,
+    block_ids_by_group,
+    group_of_layer,
+    first_block_by_group=None,
+):
     """Which (group, request token) a descriptor address names.
 
     Asks the placements where the bytes are, instead of re-deriving page
@@ -1581,8 +1599,35 @@ def component_byte_ranges(
                             - here.row_base_addr,
                             there.address(0, 0, exchange.peer_shard.start)
                             - there.row_base_addr,
-                            exchange.local_shard.count * here.content_bytes,
+                            # A shard holds every position of the block, so
+                            # its bytes span as many as the pair have in
+                            # common -- a smaller peer block pairs with part
+                            # of ours.
+                            exchange.local_shard.count
+                            * min(here.positions, there.positions)
+                            * here.content_bytes,
                         )
                     )
         ranges.append(sorted(runs))
     return ranges
+
+
+class IdentityExchange:
+    """A prepared exchange that numbers descriptors by block id.
+
+    Fixtures that drive matching or notification never handshake, so there
+    is no real descriptor layout. Starting every run at zero makes a
+    request's descriptor ids its block ids, which is what those fixtures
+    assert on.
+    """
+
+    local_descs = ()
+    peer_descs: dict = {}
+    starts: dict = {}
+    whole_groups: frozenset = frozenset()
+
+    def lookup(self, peer_tensor_parallel_rank, key):
+        import numpy as np
+
+        zero = np.zeros(1, dtype=np.int32)
+        return zero, zero

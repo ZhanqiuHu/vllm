@@ -25,6 +25,10 @@ import torch
 
 from vllm.v1.kv_cache_interface import ComponentMeta
 
+# A component's identity across engines: the layer it belongs to and its
+# name within that layer's page ("k", "v", "conv", "", ...).
+ComponentKey = tuple[str, str]
+
 __all__ = [
     "ComponentPlacement",
     "SequenceAxes",
@@ -146,15 +150,6 @@ class ComponentPlacement:
             + shard * self.shard_stride
         )
 
-    def shard_run_bytes(self, shards: int) -> int | None:
-        """Bytes of `shards` adjacent shards at one position, or None when
-        they are not adjacent and have to move separately."""
-        if shards == 1:
-            return self.content_bytes
-        if self.shard_stride == self.content_bytes:
-            return shards * self.content_bytes
-        return None
-
 
 @dataclass(frozen=True, slots=True)
 class SerializedPlacement:
@@ -233,3 +228,42 @@ def deserialize_placements(
         )
         for entry in serialized
     }
+
+
+def match_placements(
+    local: Mapping[ComponentKey, ComponentPlacement],
+    peer: Mapping[ComponentKey, ComponentPlacement],
+    *,
+    only: set[str] | None = None,
+) -> list[ComponentKey]:
+    """The components both engines hold, refusing any that disagree.
+
+    Two engines may differ in block size, TP size and packing and still hold
+    the same thing; they may not differ in what a position *is*. A mismatch
+    is refused here, at handshake, before a descriptor exists -- the
+    alternative is a transfer that succeeds and writes the wrong bytes.
+
+    `only` restricts the match to one pipeline stage's layers.
+    """
+    matched: list[ComponentKey] = []
+    for key, here in local.items():
+        there = peer.get(key)
+        if there is None or (only is not None and key[0] not in only):
+            continue
+        if here.meta.dtype != there.meta.dtype:
+            raise ValueError(
+                f"{key[0]}/{key[1]}: dtype {here.meta.dtype} here, "
+                f"{there.meta.dtype} on the peer"
+            )
+        if here.meta.tp_shard_dim != there.meta.tp_shard_dim:
+            raise ValueError(
+                f"{key[0]}/{key[1]}: TP shards axis {here.meta.tp_shard_dim} "
+                f"here, {there.meta.tp_shard_dim} on the peer"
+            )
+        if here.content_bytes != there.content_bytes:
+            raise ValueError(
+                f"{key[0]}/{key[1]}: {here.content_bytes} bytes per position "
+                f"per shard here, {there.content_bytes} on the peer"
+            )
+        matched.append(key)
+    return matched

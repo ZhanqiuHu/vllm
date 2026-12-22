@@ -3,8 +3,9 @@
 """Position-space IR for KV transfer.
 
 The connector pairs bytes by *position in the request*, never by a block id
-of whatever paging the cache happens to use. One side's block list is described by a `PositionMap`: an affine map from
-list index to request position. Every case the connector used to branch on is
+of whatever paging the cache happens to use. One side's block list is
+of whatever paging the cache happens to use. One side's block list is
+described by a `PositionMap`: an affine map from list index to position.
 a different `PositionMap`, not a different code path:
 
     full list, no prefix hit   origin=0,  stride=1

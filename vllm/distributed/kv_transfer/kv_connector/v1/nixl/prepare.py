@@ -25,7 +25,7 @@ and addresses, all declared, and would serve a cache type written tomorrow.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 
 import numpy as np
 
@@ -60,6 +60,7 @@ class _Run:
     peer_stride: int
     local_blocks: int
     peer_blocks: int
+    peer_device: int
 
     def follows(self, other: _Run) -> bool:
         """Whether this run continues `other` on both sides at once."""
@@ -89,6 +90,7 @@ class _Run:
             self.peer_stride,
             self.local_blocks,
             self.peer_blocks,
+            self.peer_device,
         )
 
 
@@ -221,6 +223,7 @@ def prepare_exchange(
                             peer_stride=there.block_stride,
                             local_blocks=here.num_blocks,
                             peer_blocks=there.num_blocks,
+                            peer_device=there.device_id,
                         )
                     )
                 continue
@@ -265,6 +268,7 @@ def prepare_exchange(
                             # shorter one spills into the next row.
                             local_blocks=here.num_blocks,
                             peer_blocks=there.num_blocks,
+                            peer_device=there.device_id,
                         )
                     )
 
@@ -290,7 +294,13 @@ def prepare_exchange(
                 ]
             )
             peer_bucket.append(
-                [run.peer_addr, run.nbytes, device_id, run.peer_stride, run.peer_blocks]
+                [
+                    run.peer_addr,
+                    run.nbytes,
+                    run.peer_device,
+                    run.peer_stride,
+                    run.peer_blocks,
+                ]
             )
         starts.setdefault(peer_rank, {})[group, shape] = (
             np.array(local_first, dtype=np.int32),

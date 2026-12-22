@@ -117,8 +117,7 @@ def plan_shard_exchange(
                 exchanges.append(
                     ShardExchange(
                         peer_tensor_parallel_rank=(
-                            peer_rank * peer_decode_context_parallel_size
-                            + dcp_rank
+                            peer_rank * peer_decode_context_parallel_size + dcp_rank
                         ),
                         local_shard=Shard(index * piece, piece),
                         peer_shard=Shard(peer_index * piece, piece),

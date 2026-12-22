@@ -31,12 +31,11 @@ def _mock_cpu_backend_block_sizes(monkeypatch):
 def _fake_remote_layer_meta_tensors(monkeypatch):
     """Remote metadata under test advertises no views, so stand in for them
     (see `fake_remote_layer_meta_tensors`)."""
-    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
-        NixlBaseConnectorWorker,
-    )
-
     from tests.v1.kv_connector.unit.utils import (
         fake_remote_component_placements,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
+        NixlBaseConnectorWorker,
     )
 
     prepare = NixlBaseConnectorWorker._prepare_exchange_with

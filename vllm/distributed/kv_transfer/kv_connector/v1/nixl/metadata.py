@@ -13,12 +13,12 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
     EngineId,
     SerializedLayerMetaTensors,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.nixl.placement import (
-    SerializedPlacement,
-)
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorHandshakeMetadata,
     KVConnectorMetadata,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.placement import (
+    SerializedPlacement,
 )
 from vllm.logger import init_logger
 

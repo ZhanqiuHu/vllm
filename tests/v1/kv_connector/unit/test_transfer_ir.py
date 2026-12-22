@@ -362,7 +362,6 @@ class TestReplacesApplyPrefixCaching:
         assert [remote_ids[i] for i in ri] == self.end_trim(local_ids, remote_ids)
 
 
-
 class TestRunsAreCutAtTheInnermostAxis:
     """A block's positions may be spread over several axes of a component's
     view, and only the innermost may be crossed freely. Pairing works in

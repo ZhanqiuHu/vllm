@@ -12,7 +12,7 @@ import threading
 import time
 import uuid
 from collections import defaultdict
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
@@ -31,47 +31,17 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
     TransferTopology,
     byte_view,
     check_compressed_kernel_split,
-    coalesce_byte_ranges,
-    contiguous_byte_ranges,
-    deserialize_layer_meta_tensors,
     expand_block_ids,
     get_current_attn_backends,
     get_current_attn_backends_and_specs,
     kv_postprocess_blksize_and_layout_on_receive,
     kv_postprocess_blksize_on_receive,
-    pair_shards,
-    serialize_layer_meta_tensors,
-    transfer_block_positions,
-    view_block_size_ratio,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     CopyBlocksOp,
     KVConnectorTransferResults,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
-from vllm.v1.kv_cache_layout import _LAYER_DIM_N
-from vllm.distributed.kv_transfer.kv_connector.v1.nixl.layout import (
-    match_placements,
-)
-from vllm.distributed.kv_transfer.kv_connector.v1.nixl.transfer_ir import (
-    PositionMap,
-    pair_positions,
-    split_runs,
-)
-from vllm.distributed.kv_transfer.kv_connector.v1.nixl.sharding import (
-    plan_shard_exchange,
-)
-from vllm.distributed.kv_transfer.kv_connector.v1.nixl.prepare import (
-    PreparedExchange,
-    prepare_exchange,
-    request_indices,
-)
-from vllm.distributed.kv_transfer.kv_connector.v1.nixl.placement import (
-    ComponentPlacement,
-    SequenceAxes,
-    deserialize_placements,
-    serialize_placements,
-)
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     GET_META_MSG,
     HB_NOTIF_PREFIX,
@@ -84,8 +54,27 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     compute_nixl_compatibility_hash,
     get_nixl_compatibility_factors,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.placement import (
+    ComponentPlacement,
+    SequenceAxes,
+    deserialize_placements,
+    match_placements,
+    serialize_placements,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.prepare import (
+    PreparedExchange,
+    prepare_exchange,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.sharding import (
+    plan_shard_exchange,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.stats import (
     NixlKVConnectorStats,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.transfer_ir import (
+    PositionMap,
+    pair_positions,
+    split_runs,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import (
     _NIXL_SUPPORTED_DEVICE,
@@ -118,7 +107,6 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.platforms import current_platform
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
-from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.network_utils import make_zmq_path
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -127,16 +115,16 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.hisparse.runtime import get_hisparse_host_leader_rank
 from vllm.v1.kv_cache_interface import (
-    ComponentMeta,
     AttentionSpec,
+    ComponentMeta,
     KVCacheLayout,
     KVCacheSpec,
     KVCacheViews,
     MambaSpec,
     MLAAttentionSpec,
     SparseCacheRole,
-    compute_layer_kv_cache_shape_bytes,
 )
+from vllm.v1.kv_cache_layout import _LAYER_DIM_N
 from vllm.v1.worker.utils import select_common_block_size
 
 if TYPE_CHECKING:
@@ -286,7 +274,6 @@ class NixlBaseConnectorWorker:
     # Where every component's bytes are, rebuilt on each registration. The
     # empty default lets a worker be inspected before it has registered.
     _component_placements: Mapping[tuple[str, str], ComponentPlacement] = {}
-    _group_positions: tuple[int, ...]
     _group_dcp_sharded: tuple[bool, ...]
     block_len_per_layer: list[int]
     _physical_blocks_per_group: list[int]
@@ -489,9 +476,7 @@ class NixlBaseConnectorWorker:
             rows = max(1, local_positions // local_run)
             touched = written.get(group, set())
             missing = {
-                block * rows + row
-                for block in blocks
-                for row in range(rows)
+                block * rows + row for block in blocks for row in range(rows)
             } - touched
             if missing:
                 stale[group] = missing
@@ -518,9 +503,10 @@ class NixlBaseConnectorWorker:
         for group, shape in self._run_shapes_by_group(stage).items():
             if group >= len(local_block_ids) or group >= len(peer_block_ids):
                 continue
-            if exchanges_with and peer_tensor_parallel_rank not in exchanges_with[
-                group
-            ]:
+            if (
+                exchanges_with
+                and peer_tensor_parallel_rank not in exchanges_with[group]
+            ):
                 continue
             mine, theirs = local_block_ids[group], peer_block_ids[group]
             if not len(mine) or not len(theirs):
@@ -529,9 +515,11 @@ class NixlBaseConnectorWorker:
             # The consumer registered only the blocks it still needs; the
             # producer holds the whole sequence. The two end at the same
             # position, so the producer's last blocks are the ones written.
+            # The consumer's shorter list names the tail of the sequence, so
+            # its first block sits `behind` positions into the producer's.
             behind = len(mine) * local_positions - len(theirs) * peer_positions
-            local_map = PositionMap(max(0, behind), 1, local_positions, len(mine))
-            peer_map = PositionMap(max(0, -behind), 1, peer_positions, len(theirs))
+            local_map = PositionMap(max(0, -behind), 1, local_positions, len(mine))
+            peer_map = PositionMap(max(0, behind), 1, peer_positions, len(theirs))
             span = range(
                 max(local_map.start, peer_map.start),
                 min(local_map.stop, peer_map.stop),
@@ -539,28 +527,16 @@ class NixlBaseConnectorWorker:
             if stage.prepared is not None and group in stage.prepared.whole_groups:
                 # The block moves whole: one run per paired block.
                 local_run = peer_run = local_positions
-            import os as _o
-            if _o.environ.get("NIXL_D"):
-                _r = split_runs(
-                    pair_positions(local_map, peer_map, span), local_run, peer_run
-                )
-                with open("/tmp/nd.txt", "a") as fh:
-                    fh.write(
-                        f"g={group} lpos={local_positions} lrun={local_run} "
-                        f"ppos={peer_positions} prun={peer_run}\n"
-                        f"   lblk={list(local_blocks)} pblk={list(peer_blocks)}\n"
-                        f"   lmap(org={local_map.origin},u={local_map.units},"
-                        f"n={local_map.count})=[{local_map.start},{local_map.stop})\n"
-                        f"   pmap(org={peer_map.origin},u={peer_map.units},"
-                        f"n={peer_map.count})=[{peer_map.start},{peer_map.stop})\n"
-                        f"   span={span} nruns={len(_r)}\n"
-                        f"   runs={[(x.local_slot, x.local_offset, x.remote_slot, x.remote_offset, x.length) for x in _r][:8]}\n"
-                    )
             for run in split_runs(
                 pair_positions(local_map, peer_map, span), local_run, peer_run
             ):
                 runs.append(
-                    (group, run.alignment, mine[run.local_slot], theirs[run.remote_slot])
+                    (
+                        group,
+                        run.alignment,
+                        mine[run.local_slot],
+                        theirs[run.remote_slot],
+                    )
                 )
         return runs
 
@@ -1120,7 +1096,6 @@ class NixlBaseConnectorWorker:
         group_specs = [
             next(iter(g.kv_cache_specs.values())) for g in global_transfer_groups
         ]
-        self._group_positions = tuple(s.num_states for s in group_specs)
         self._group_dcp_sharded = tuple(s.dcp_sharded for s in group_specs)
         # MLA drafts running at DCP=1 under a DCP target: a DCP peer holds
         # them in full on every rank.
@@ -1665,7 +1640,6 @@ class NixlBaseConnectorWorker:
             self.use_host_buffer,
         )
 
-        layout = KVCacheLayout[self.kv_cache_layout].layer_view_order
         region_mem_types: list[str] = []
         base_addrs: list[int] = []
         region_layers: list[list[str]] = []
@@ -1710,7 +1684,6 @@ class NixlBaseConnectorWorker:
                 base_addr = cache.data_ptr()
                 block_stride = block_len = cache.stride(0) * cache.element_size()
                 num_blocks = cache.shape[0]
-                contiguous = True
             else:
                 # A page of several spans (heads apart) starts at its first.
                 page_spans = memory.layer_spans[layer_name]
@@ -1719,7 +1692,6 @@ class NixlBaseConnectorWorker:
                 block_stride = page_spans[0].block_stride // physical_blocks
                 block_len = sum(s.length for s in page_spans) // physical_blocks
                 num_blocks = config.pool_num_blocks(pool) * physical_blocks
-                contiguous = len(page_spans) == 1
             if cache.device.type == "cpu":
                 mem_type = "DRAM"
             else:
@@ -1730,13 +1702,9 @@ class NixlBaseConnectorWorker:
             # of this group spans `physical_blocks` separately addressed
             # sub-arrays, which is one more sequence axis and nothing else;
             # no consumer of a placement knows why there are two.
-            for component_name, view in layer_spec.slice_for_tp_transfer(
-                block
-            ).items():
+            for component_name, view in layer_spec.slice_for_tp_transfer(block).items():
                 sequence = SequenceAxes(
-                    (
-                        ((physical_blocks, block_stride),) if physical_blocks > 1 else ()
-                    )
+                    (((physical_blocks, block_stride),) if physical_blocks > 1 else ())
                     + ((view.shape[_LAYER_DIM_N], view.stride(_LAYER_DIM_N)),)
                 )
                 self._component_placements[layer_name, component_name] = (
@@ -2188,7 +2156,9 @@ class NixlBaseConnectorWorker:
                 source_ranks[group].add(peer_rank)
         self.source_ranks[engine_id] = [tuple(sorted(r)) for r in source_ranks]
 
-        if len(prepared.local_descs):
+        # Our own side of the exchange does not depend on which peer rank we
+        # are talking to, so it is registered once for the whole stage.
+        if stage.local_descs is None and len(prepared.local_descs):
             stage.local_descs = _LocalDescs(
                 self.nixl_wrapper.prep_xfer_dlist(
                     "NIXL_INIT_AGENT",
@@ -2301,9 +2271,7 @@ class NixlBaseConnectorWorker:
                     )
                 # blocking
                 block_ids = [
-                    block_id
-                    for group in meta.local_block_ids
-                    for block_id in group
+                    block_id for group in meta.local_block_ids for block_id in group
                 ]
                 self.copy_blocks(
                     self.device_kv_caches,

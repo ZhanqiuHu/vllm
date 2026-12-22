@@ -33,6 +33,7 @@ from unittest.mock import MagicMock, patch
 import msgspec
 import numpy as np
 import pytest
+import torch
 
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     KVOutputAggregator,
@@ -62,9 +63,12 @@ from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.outputs import KVConnectorOutput
 
 from .utils import (
+    IdentityExchange,
     create_model_runner_output,
     create_request,
+    desc_ids_for,
     expand_strided_descs,
+    fake_local_component_placements,
     make_nixl_pcp_producer,
     make_nixl_push_scheduler,
     pair_groups,
@@ -445,6 +449,10 @@ class _StubWriterWorker(NixlPushConnectorWorker):
                 sequence=SimpleNamespace(run=1),
             )
         }
+        # Which peer ranks each group is exchanged with; a stub that never
+        # handshakes reaches every rank of every group.
+        w.source_ranks = {}
+        w._layer_specs = {}
         w._sending_transfers_lock = threading.Lock()
         w._push_finished_blocks = {}
         w._push_kv_checksums = {}
@@ -1328,6 +1336,7 @@ class TestPushWriterNotifs:
         )
         w._compute_desc_ids = MagicMock(return_value=([0], [0]))  # type: ignore[method-assign]
         stage = remote_stage(w, w.engine_id)
+        stage.prepared = IdentityExchange()
         stage.local_descs = MagicMock(handle=1)
         stage.xfer_side_handles = {0: 2}
         w.nixl_wrapper.make_prepped_xfer.return_value = 101
@@ -1854,6 +1863,7 @@ class TestPushWriterMlaReplication:
         stage = remote_stage(w, engine_id)
         stage.pairs = region_pairs_by_index(1)
         stage.xfer_side_handles = {r: 1000 + r for r in d_ranks}
+        stage.prepared = IdentityExchange()
         w._remote_agents = {engine_id: {(0, r): f"agent-{r}" for r in d_ranks}}
         return w, engine_id
 
@@ -1949,6 +1959,7 @@ class TestPushPrefixCaching:
         w._remote_physical_blocks_per_group = {engine_id: [1]}
         stage = remote_stage(w, engine_id)
         w.remote_group_ids = {engine_id: [0]}
+        stage.prepared = IdentityExchange()
         stage.pairs = region_pairs_by_index(1)
         stage.xfer_side_handles = {0: 5000}
         # One whole-block desc per block on both sides, so desc ids are the
@@ -2069,10 +2080,35 @@ def _layer_routing_worker(
     worker.kv_cache_config = MagicMock(transfer_group_index_by_layer=group_by_layer)
     worker._group_spec_types = (AttentionSpec,) * (max(group_by_layer.values()) + 1)
     worker.transfer_topo = MagicMock()
+    worker.transfer_topo.get_engine_info.return_value = SimpleNamespace(
+        remote_tp_size=1, remote_dcp_size=1, tp_size=1
+    )
     worker.region_group_ids = [group_by_layer[layers[0]] for layers in region_layers]
     worker.block_len_per_layer = [128] * len(region_layers)
+    worker.transfer_tp_size = 1
+    worker.transfer_tp_rank = 0
+    worker.dcp_rank = 0
     worker._set_region_layers(region_layers)
+    _specs_from_block_lens(worker)
     return worker
+
+
+def _specs_from_block_lens(worker) -> None:
+    """Give each layer the attention spec its declared block length implies.
+
+    These tests state geometry as bytes per block; a page holds `k` and `v`
+    of `block_size` tokens, so the head size follows.
+    """
+    worker._layer_specs = {
+        layer: AttentionSpec(
+            block_size=worker.block_size,
+            num_kv_heads=1,
+            head_size=max(1, block_len // (2 * worker.block_size * 2)),
+            dtype=torch.float16,
+        )
+        for block_len, layers in zip(worker.block_len_per_layer, worker.region_members)
+        for layer in layers
+    }
 
 
 def _prep_whole_blocks(worker, metadata, pairs, base_addresses) -> list[np.ndarray]:
@@ -2081,6 +2117,8 @@ def _prep_whole_blocks(worker, metadata, pairs, base_addresses) -> list[np.ndarr
     engine_id = metadata.engine_id
     num_remote = len(metadata.kv_caches_base_addr)
     stage = remote_stage(worker, engine_id)
+    stage.prepared = IdentityExchange()
+    stage.layers = [layer for names in worker.region_members for layer in names]
     stage.pairs = pairs
     stage.byte_ranges = [
         {0: [(0, 0, worker.block_len_per_layer[local])]} for local in pair_locals(pairs)
@@ -2090,6 +2128,9 @@ def _prep_whole_blocks(worker, metadata, pairs, base_addresses) -> list[np.ndarr
     )
     worker.nixl_memory_type = "VRAM"
     worker.kv_caches_base_addr = {worker.engine_id: {worker.tp_rank: base_addresses}}
+    _specs_from_block_lens(worker)
+    worker._component_placements = {}
+    fake_local_component_placements(worker)
     worker.block_stride_per_layer = getattr(
         worker, "block_stride_per_layer", list(worker.block_len_per_layer)
     )
@@ -2198,8 +2239,12 @@ def test_layer_descriptors_pair_layers_across_asymmetric_pp_split(
     local_descs, remote_descs = _prep_whole_blocks(
         worker, consumer, pairs, [0x1000, 0x2000, 0x3000]
     )
-    local_ids, remote_ids = worker._compute_desc_ids(
-        remote_stage(worker, consumer.engine_id), 0, [[1, 2], [3]], [[0, 1], [2]]
+    local_ids, remote_ids = desc_ids_for(
+        worker,
+        remote_stage(worker, consumer.engine_id),
+        0,
+        [[1, 2], [3]],
+        [[0, 1], [2]],
     )
     assert len(local_descs) == sum(worker.region_num_blocks)
     assert len(remote_descs) == sum(consumer.region_num_blocks[1:])

@@ -48,9 +48,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
     NixlBaseConnectorWorker,
     _RemoteStage,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.nixl.prepare import (
-    request_indices,
-)
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     HB_NOTIF_PREFIX,
     KV_CHECKSUM_NOTIF_PREFIX,
@@ -61,6 +58,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     ReqMeta,
     TransferHandle,
     TransferId,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.prepare import (
+    request_indices,
 )
 from vllm.logger import init_logger
 
@@ -670,7 +670,6 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         a request's handles atomically), or `None` if nothing was submitted.
         """
         assert self.transfer_topo is not None
-        remote_info = self.transfer_topo.get_engine_info(dst_engine_id)
         # The notif D receives when the WRITE completes, with the request's KV
         # checksums if the scheduler sent any.
         if (checksums := self._push_kv_checksums.get(request_id)) is not None:

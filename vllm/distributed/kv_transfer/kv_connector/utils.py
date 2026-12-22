@@ -28,7 +28,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
-from vllm.v1.kv_cache_layout import _LAYER_DIM_H, _LAYER_DIM_N
+from vllm.v1.kv_cache_layout import _LAYER_DIM_H
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 
 if TYPE_CHECKING:
@@ -649,45 +649,6 @@ def byte_view(cache: torch.Tensor) -> torch.Tensor:
     )
 
 
-def view_block_size_ratio(
-    views: dict[str, torch.Tensor], other_views: dict[str, torch.Tensor]
-) -> int:
-    """How many blocks of the other side a block of ours holds, from the
-    states of both sides' `KVCacheSpec.slice_for_tp_transfer` views of a
-    layer."""
-    for name, view in views.items():
-        if name in other_views:
-            num_states = other_views[name].shape[_LAYER_DIM_N]
-            if view.shape[_LAYER_DIM_N] % num_states:
-                raise NotImplementedError(
-                    f"A block of {name!r} holds {view.shape[_LAYER_DIM_N]} states "
-                    f"here, which is not a multiple of the other side's "
-                    f"{num_states}."
-                )
-            return view.shape[_LAYER_DIM_N] // num_states
-    return 1
-
-
-def serialize_layer_meta_tensors(
-    views: dict[str, torch.Tensor],
-) -> SerializedLayerMetaTensors:
-    return {
-        name: (view.storage_offset(), tuple(view.shape), tuple(view.stride()))
-        for name, view in views.items()
-    }
-
-
-def deserialize_layer_meta_tensors(
-    serialized: SerializedLayerMetaTensors,
-) -> dict[str, torch.Tensor]:
-    """The serialized byte views as tensors on the meta device."""
-    block = torch.empty(0, dtype=torch.int8, device="meta")
-    return {
-        name: block.as_strided(shape, strides, offset)
-        for name, (offset, shape, strides) in serialized.items()
-    }
-
-
 def pair_shards(
     views: dict[str, torch.Tensor],
     tp_size: int,
@@ -832,24 +793,6 @@ def contiguous_byte_ranges(
             for s, d in zip(src_offsets.tolist(), dst_offsets.tolist())
         ]
     return ranges
-
-
-def coalesce_byte_ranges(ranges: Iterable[tuple]) -> list[tuple]:
-    """Merge each `(offset, other_offset, num_bytes, *rest)` range into the
-    one before it when it starts where that one ends on both sides. The
-    merged range keeps the `rest` of its first."""
-    merged: list[tuple] = []
-    for src, dst, size, *rest in ranges:
-        if merged:
-            last_src, last_dst, last_size, *last_rest = merged[-1]
-            if (last_src + last_size, last_dst + last_size) == (src, dst):
-                merged[-1] = (last_src, last_dst, last_size + size, *last_rest)
-                continue
-        merged.append((src, dst, size, *rest))
-    return merged
-
-
-# ---- Per-engine transfer info ----
 
 
 @dataclass(frozen=True, slots=True)

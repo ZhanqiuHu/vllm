@@ -29,14 +29,13 @@ import torch
 from tests.v1.kv_connector.unit.utils import (
     KVCacheGroupSpec,
     desc_ids_for,
-    resolve_desc_by_placement,
     make_kv_cache_group_from_specs,
     remote_stage,
+    resolve_desc_by_placement,
 )
 from vllm.config import ParallelConfig, set_current_vllm_config
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     KVOutputAggregator,
-    serialize_layer_meta_tensors,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker as bw
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
@@ -1344,8 +1343,7 @@ def test_head_major_kernel_rows_larger_than_transfer_block_tile_densely():
     assert set(worker.block_len_per_layer) == {page}
     assert set(worker.block_stride_per_layer) == {page}
     assert all(
-        placement.meta.contiguous
-        for placement in worker._component_placements.values()
+        placement.meta.contiguous for placement in worker._component_placements.values()
     )
 
 
@@ -1641,7 +1639,6 @@ def _run_hetero_case(
     remote_kernel = remote_kernel or kernel
     # Transfer unit: the remote kernel block when it divides the local one.
     unit = math.gcd(kernel, remote_kernel)
-    remote_ppl = remote_block // remote_kernel
     matched = num_tokens - 1  # mamba N-1 rule
     # D allocates for the pulled tokens (matched), not the prompt length.
     n_local = -(-matched // local_block)
@@ -1719,9 +1716,7 @@ def _run_hetero_case(
             assert llen == rlen, (
                 f"a pair must move the same bytes: local {llen} vs remote {rlen}"
             )
-            local_origin = {
-                g: n for g, n in enumerate(meta.local_num_computed_blocks)
-            }
+            local_origin = {g: n for g, n in enumerate(meta.local_num_computed_blocks)}
             local = resolve_desc_by_placement(
                 laddr,
                 llen,
@@ -3524,9 +3519,7 @@ def test_pull_from_hma_pp_stages_pairs_unequal_blocks_after_prefix_hit():
     # block -- page 10 <- page 4. The old rule trimmed the producer's list
     # to the consumer's *block* count ([2,4,6] -> [6]) and zipped, which
     # discarded two of its blocks and delivered 4 tokens into room for 8.
-    assert pairs == _expected_page_pairs(
-        decode, stages, ([10], [6, 7]), ([4], [1, 7])
-    )
+    assert pairs == _expected_page_pairs(decode, stages, ([10], [6, 7]), ([4], [1, 7]))
     # Which sub-blocks a transfer covered is no longer carried on the
     # request: the pairs above say exactly which pages move, and what they
     # leave uncovered is zero-filled from the same pairing.

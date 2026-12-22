@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds, EngineId
+from vllm.distributed.kv_transfer.kv_connector.utils import EngineId
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
     NixlBaseConnectorWorker,
     _LocalDescs,
@@ -235,13 +235,6 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             != self._physical_blocks_per_logical_kv_block
         )
         local_block_ids = meta.local_block_ids
-        num_groups = len(meta.local_block_ids)
-
-        def group_ids(block_ids: BlockIds, rank: int) -> list[list[int]]:
-            return [
-                list(block_ids[g]) if rank in source_ranks[g] else []
-                for g in range(num_groups)
-            ]
 
         if (
             local_block_ids
@@ -279,7 +272,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
 
         # A page is stale only if no rank and no stage wrote it.
         stale: dict[int, set[int]] | None = None
-        for rank, by_stage in runs_by_peer_rank.items():
+        for by_stage in runs_by_peer_rank.values():
             for stage in stages.values():
                 here = self._stale_pages(meta, stage, by_stage[stage.pp_rank])
                 if stale is None:
