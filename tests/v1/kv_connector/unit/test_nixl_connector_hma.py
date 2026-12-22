@@ -146,8 +146,16 @@ def _mla_placements(layers, positions, *, blocks=100, base=0x10_000_000):
     return out
 
 
-def _region_placements(worker, local_ratio, remote_ratio, layers=("host", "indexer")):
-    """Both sides' placements for the region-pull fixture's two regions."""
+def _region_placements(worker, local_ratio, remote_ratio, region_groups=(0, 1)):
+    """Both sides' placements, one component per region.
+
+    `region_groups` is the transfer group each region belongs to, which the
+    cache config is made to agree with: the fixture's regions are layers.
+    """
+    layers = [f"region{region}" for region in range(len(region_groups))]
+    worker.kv_cache_config.__dict__["transfer_group_index_by_layer"] = dict(
+        zip(layers, region_groups)
+    )
     worker._component_placements = _mla_placements(
         layers, worker.block_size * local_ratio
     )
@@ -156,7 +164,7 @@ def _region_placements(worker, local_ratio, remote_ratio, layers=("host", "index
     )
 
 
-def _whole_block_descs(worker, ranks=(0,)) -> None:
+def _whole_block_descs(worker, ranks=(0,), peer_dcp_size=1) -> None:
     """Lay out the stage's descriptors from the two sides' placements.
 
     The real preparation, so the ids a request resolves to are the ones a
@@ -175,9 +183,12 @@ def _whole_block_descs(worker, ranks=(0,)) -> None:
         group_of_layer=worker.kv_cache_config.transfer_group_index_by_layer,
         local_tensor_parallel_size=1,
         local_tensor_parallel_rank=0,
-        peer_tensor_parallel_size=len(ranks),
+        peer_tensor_parallel_size=max(1, len(ranks) // peer_dcp_size),
         device_id=0,
         receiving=True,
+        peer_decode_context_parallel_size=peer_dcp_size,
+        local_decode_context_parallel_rank=worker.dcp_rank,
+        local_decode_context_parallel_size=worker.dcp_size,
     )
     stage.xfer_side_handles = stage.xfer_side_handles or {r: 1000 + r for r in ranks}
     stage.region_num_blocks = stage.region_num_blocks or [100] * len(
@@ -223,6 +234,7 @@ def region_pull_worker():
         ],
     )
     worker._group_spec_types = (MLAAttentionSpec, MLAAttentionSpec)
+    worker._group_dcp_sharded = (True, True)
     worker._dcp_replicated_groups = set()
     worker.region_group_ids = [0, 1]
     stage = remote_stage(worker, "P")
@@ -355,7 +367,8 @@ def test_dcp_region_pull(region_pull_worker, num_pages, region_groups):
     ranks = tuple(range(8))
     worker.source_ranks["P"] = [ranks, ranks]
     remote_stage(worker, "P").xfer_side_handles = {r: 1000 + r for r in ranks}
-    _whole_block_descs(worker, ranks)
+    _region_placements(worker, 1, 1, region_groups)
+    _whole_block_descs(worker, ranks, peer_dcp_size=8)
     worker._remote_agents = {"P": {(0, r): f"P-rank{r}" for r in ranks}}
     # Two regions with different prefix hits, plus one padding page each.
     local = (
@@ -366,7 +379,7 @@ def test_dcp_region_pull(region_pull_worker, num_pages, region_groups):
     meta = ReqMeta(
         local,
         tp_size=8,
-        local_num_computed_blocks=(0, 1, 2),
+        local_num_computed_blocks=(1, 2),
         remote=RemoteMeta(
             [[10, 11, 12]],
             "localhost",
@@ -382,24 +395,28 @@ def test_dcp_region_pull(region_pull_worker, num_pages, region_groups):
         for call in worker._read_blocks_mixed.call_args_list
     }
     notified = {call.args[0] for call in worker.nixl_wrapper.send_notif.call_args_list}
+    remote_ids = [[10, 11, 12]]
     for rank in ranks:
-        expected = [
-            (region * 100 + 30 + group * 10 + page, region * 100 + 10 + page // 8)
-            # Descriptors are emitted by local cache group, then by region.
-            for region, group in sorted(enumerate(region_groups), key=lambda x: x[1])
-            # DCP pairing has no token end, so the allocated padding page is read.
-            for page in range(group + 1, num_pages + 1)
-            if page % 8 == rank
-        ]
-        if expected:
-            read = reads[rank]
-            assert (
-                list(zip(read["local_block_descs_ids"], read["remote_block_descs_ids"]))
-                == expected
-            )
-            assert f"P-rank{rank}" not in notified
-        else:
+        # Each group's pages past its prefix hit, striped over the producer's
+        # DCP ranks. Padding is read too: DCP pairing has no token end.
+        expected = {
+            group: {
+                position
+                for page in range(group + 1, num_pages + 1)
+                if page % 8 == rank
+                for position in range(page * 64, (page + 1) * 64)
+            }
+            for group in dict.fromkeys(region_groups)
+        }
+        expected = {group: p for group, p in expected.items() if p}
+        if not expected:
             assert rank not in reads and f"P-rank{rank}" in notified
+            continue
+        local_covered, _ = _positions_read(
+            worker, reads[rank], local, remote_ids, dict(enumerate((1, 2)))
+        )
+        assert local_covered == expected
+        assert f"P-rank{rank}" not in notified
 
 
 @pytest.mark.cpu_test

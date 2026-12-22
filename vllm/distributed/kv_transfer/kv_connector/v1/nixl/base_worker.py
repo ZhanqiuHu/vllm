@@ -378,15 +378,16 @@ class NixlBaseConnectorWorker:
                 continue
             local_positions, local_run, peer_positions, peer_run = shape
             # A group every DCP rank holds whole is not shared out, whatever
-            # its spec declares: one rank serves it entire.
-            # Only actually shared out when DCP is on: otherwise this rank
-            # holds the group's blocks consecutively, however the spec
-            # declares it could be split.
-            sharded = (
-                self.dcp_size > 1
-                and self._group_dcp_sharded[group]
+            # its spec declares: one rank serves it entire. And a side only
+            # stripes its blocks when its own DCP is on, so the two sides
+            # answer this separately -- a DCP producer may be read by a
+            # consumer that runs none.
+            can_share = (
+                self._group_dcp_sharded[group]
                 and group not in self._dcp_replicated_groups
             )
+            local_sharded = can_share and self.dcp_size > 1
+            peer_sharded = can_share and peer_info.remote_dcp_size > 1
             # Where our list sits in the request. Under DCP the scheduler's
             # prefix count fixes it, because a rank's blocks are interleaved
             # from the first token. Otherwise the two lists end at the same
@@ -394,7 +395,7 @@ class NixlBaseConnectorWorker:
             # the whole sequence -- so the start follows from the lengths.
             local_map = PositionMap.for_slots(
                 units=local_positions,
-                dcp_sharded=sharded,
+                dcp_sharded=local_sharded,
                 count=len(local_blocks),
                 first_block=computed[group] if group < len(computed) else 0,
                 dcp_size=self.dcp_size,
@@ -402,7 +403,7 @@ class NixlBaseConnectorWorker:
             )
             peer_map = PositionMap.for_slots(
                 units=peer_positions,
-                dcp_sharded=sharded,
+                dcp_sharded=peer_sharded,
                 count=len(peer_blocks),
                 dcp_size=peer_info.remote_dcp_size,
                 dcp_rank=peer_tensor_parallel_rank % peer_info.remote_dcp_size,
