@@ -12,12 +12,12 @@ differs only in declared numbers.
 import pytest
 import torch
 
-from vllm.distributed.kv_transfer.kv_connector.v1.nixl.descriptors import Shard
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.placement import (
     ComponentPlacement,
     SequenceAxes,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.sharding import (
+    Shard,
     plan_shard_exchange,
 )
 from vllm.v1.kv_cache_interface import ComponentMeta

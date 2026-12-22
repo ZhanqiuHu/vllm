@@ -23,9 +23,19 @@ from __future__ import annotations
 from dataclasses import dataclass
 from math import gcd
 
-from vllm.distributed.kv_transfer.kv_connector.v1.nixl.descriptors import Shard
+__all__ = ["Shard", "ShardExchange", "plan_shard_exchange"]
 
-__all__ = ["ShardExchange", "plan_shard_exchange"]
+
+@dataclass(frozen=True, slots=True)
+class Shard:
+    """The slice of a component one rank moves with one peer rank."""
+
+    start: int
+    count: int
+
+    def __post_init__(self) -> None:
+        if self.count < 1 or self.start < 0:
+            raise ValueError(f"malformed shard {self.start}+{self.count}")
 
 
 @dataclass(frozen=True, slots=True)
