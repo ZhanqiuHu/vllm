@@ -49,6 +49,29 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorTransferResults,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
+from vllm.v1.kv_cache_layout import _LAYER_DIM_N
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.layout import (
+    match_placements,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.transfer_ir import (
+    PositionMap,
+    pair_positions,
+    split_runs,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.sharding import (
+    plan_shard_exchange,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.prepare import (
+    PreparedExchange,
+    prepare_exchange,
+    request_indices,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.placement import (
+    ComponentPlacement,
+    SequenceAxes,
+    deserialize_placements,
+    serialize_placements,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     GET_META_MSG,
     HB_NOTIF_PREFIX,
@@ -104,6 +127,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.hisparse.runtime import get_hisparse_host_leader_rank
 from vllm.v1.kv_cache_interface import (
+    ComponentMeta,
     AttentionSpec,
     KVCacheLayout,
     KVCacheSpec,
@@ -194,9 +218,18 @@ class _RemoteStage:
     desc_starts: dict[int, dict[int, tuple[np.ndarray, np.ndarray]]] = field(
         default_factory=dict
     )
-    # Local desc list covering this stage's byte ranges (shared via
-    # `_local_desc_lists` when another stage moves the same ranges).
+    # Local desc list covering this stage's byte ranges.
     local_descs: _LocalDescs | None = None
+    # Everything fixed with this peer at handshake: which run shapes exist
+    # and where each side's descriptors for them start.
+    prepared: PreparedExchange | None = None
+    # The peer this stage belongs to.
+    engine_id: EngineId = ""
+    # The peer's placements, kept so a request can read both sides'
+    # geometry without going back to the handshake message.
+    peer_placements: dict[tuple[str, str], ComponentPlacement] = field(
+        default_factory=dict
+    )
 
 
 class DeferredBlockRelease:
@@ -250,6 +283,8 @@ class NixlBaseConnectorWorker:
     transfer_tp_size: int
     transfer_tp_rank: int
     _group_spec_types: tuple[type[KVCacheSpec], ...]
+    _group_positions: tuple[int, ...]
+    _group_dcp_sharded: tuple[bool, ...]
     block_len_per_layer: list[int]
     _physical_blocks_per_group: list[int]
     model_config: Any
@@ -273,214 +308,230 @@ class NixlBaseConnectorWorker:
             return self.host_buffer_kv_cache_layout
         return self.kv_cache_layout
 
-    def _transfer_block(
-        self,
-        spec: KVCacheSpec,
-        group: int,
-        block_len: int,
-        layout: Sequence[int],
-        block_size_ratio: int = 1,
-    ) -> torch.Tensor:
-        """One `[1, H, N, C]` block of bytes of a layer on the meta device, or
-        `block_len` opaque bytes. A block in the layout of a remote with
-        blocks `block_size_ratio` times smaller is one of its blocks."""
-        if not spec.has_layer_views:
-            shape: tuple[int, ...] = (1, 1, 1, block_len)
-        else:
-            tokens = spec.block_size // (
-                self._physical_blocks_per_group[group] * block_size_ratio
-            )
-            shape = (1, *compute_layer_kv_cache_shape_bytes(spec, 1, tokens)[1:])
-        block = torch.empty_permuted(shape, layout, dtype=torch.int8, device="meta")
-        return block.as_strided(shape, (block_len, *block.stride()[1:]))
+    def _run_shapes_by_group(
+        self, stage: _RemoteStage
+    ) -> dict[int, tuple[int, int, int, int]]:
+        """Per cache group, both sides' positions per block and the longest
+        run each can address without a break.
 
-    def _tp_byte_ranges(
-        self,
-        nixl_agent_meta: NixlAgentMetadata,
-        regions: list[tuple[int, int]],
-        remote_tp_size: int,
-        remote_dcp_size: int,
-        receiving: bool,
-    ) -> list[dict[int, list[tuple[int, int, int]]]]:
-        """What each `(local region, cache group)` moves with each remote
-        rank, from both sides' `slice_for_tp_transfer` views:
-
-            ranges[k][remote_rank] = [(local_offset, remote_offset, num_bytes)]
-
-        in bytes from the start of a transfer block on each side. A rank that
-        moves none of a region is left out.
+        One shape per group: its components share a block table, so they
+        share a block size and are cut the same way.
         """
-        assert self.transfer_topo is not None
-        topo = self.transfer_topo
-        tp_size, tp_rank = self.transfer_tp_size, self.transfer_tp_rank
-        remote_views_by_layer = {
-            name: deserialize_layer_meta_tensors(views)
-            for name, views in nixl_agent_meta.layer_meta_tensors.items()
-        }
-        all_ranges = []
-        for local, group in regions:
-            # A region's layers view the same blocks: any one stands for all.
-            name = self.region_members[local][0]
-            spec = self._layer_specs[name]
-            if name not in remote_views_by_layer:
-                raise ValueError(f"The remote advertised no views of {name!r}.")
-            views, contiguous = self._layer_views[name]
-            remote_views = remote_views_by_layer[name]
-
-            # Block size and layout: the transfer block. The receiver decides
-            # where bytes land; a sender pairs the views of its cache with the
-            # receiver's. Blocks of our layout and block size land where they
-            # belong. Others land as the remote stores them, `ratio` to a
-            # contiguous block of ours, and are reordered after the transfer.
-            ratio = view_block_size_ratio(views, remote_views)
-            block_len = self.block_len_per_layer[local] // ratio
-            layout = nixl_agent_meta.kv_cache_layout
-            if ratio != 1 or layout != self.transfer_kv_cache_layout:
-                if not receiving:
-                    raise NotImplementedError(
-                        f"Sending {name!r} to a remote of another KV cache "
-                        "layout or block size is not supported."
-                    )
-                if not contiguous:
-                    raise NotImplementedError(
-                        f"The blocks of {name!r} are not contiguous, so the "
-                        "remote's cannot land in them: use the same KV cache "
-                        "layout and block size on both sides."
-                    )
-                order = KVCacheLayout[layout].layer_view_order
-                views = spec.slice_for_tp_transfer(
-                    self._transfer_block(spec, group, block_len, order, ratio)
+        group_of_layer = self.kv_cache_config.transfer_group_index_by_layer
+        shapes: dict[int, tuple[int, int, int, int]] = {}
+        for key, there in stage.peer_placements.items():
+            here = self._component_placements.get(key)
+            if here is not None:
+                shapes.setdefault(
+                    group_of_layer[key[0]],
+                    (
+                        here.positions,
+                        here.sequence.run,
+                        there.positions,
+                        there.sequence.run,
+                    ),
                 )
-            # Both sides lay out every block alike: pair the first of each.
-            views = {component: view[:1] for component, view in views.items()}
-            remote_views = {
-                component: view[:1] for component, view in remote_views.items()
-            }
+        return shapes
 
-            # TP: pair our shards with those of the remote. DCP shares out a
-            # request's blocks among ranks that hold the same shards, so a
-            # sender's ranks count by DCP group. It leaves recurrent state
-            # alone.
-            dcp_size, remote_dcp = (
-                (topo.dcp_size, remote_dcp_size)
-                if isinstance(spec, AttentionSpec)
-                else (1, 1)
-            )
-            if not receiving and dcp_size != remote_dcp:
-                # A push pairs the two ranks' blocks of a request in order.
-                raise NotImplementedError(
-                    f"Sending {name!r} to a remote of another DCP size is not "
-                    "supported."
-                )
-            group_size, remote_group_size = (
-                (1, remote_dcp) if receiving else (dcp_size, 1)
-            )
-            pairs_by_group = pair_shards(
-                views,
-                tp_size // group_size,
-                tp_rank // group_size,
-                remote_views,
-                remote_tp_size // remote_group_size,
-                receiving=receiving,
-            )
-            # DCP: of a paired group, the ranks that hold blocks of a request
-            # in common with this rank.
-            pairs_by_rank = {
-                rank: pairs_by_group[rank // remote_group_size]
-                for rank in range(remote_tp_size)
-                if rank // remote_group_size in pairs_by_group
-                and topo.shares_blocks(rank, remote_dcp)
-            }
+    def _paired_runs(
+        self, meta: ReqMeta, peer_tensor_parallel_rank: int, stage: _RemoteStage
+    ) -> list[tuple[int, tuple[int, int, int], int, int]]:
+        """The runs this request moves with one peer rank, for one stage.
 
-            # Bytes: the runs of each pair that are contiguous on both sides,
-            # in the order of ours. A block the two sides hold with the same
-            # views needs no pairing and moves whole, with the padding that
-            # its views do not cover; as on main, recurrent state sharded
-            # across TP leaves its padding behind.
-            sharded_state = isinstance(spec, MambaSpec) and not spec.tp_replicated
-            ours, theirs = map(serialize_layer_meta_tensors, (views, remote_views))
-            whole = contiguous and not sharded_state and ours == theirs
-            all_ranges.append(
-                {
-                    rank: [(0, 0, block_len)]
-                    if whole
-                    else sorted(contiguous_byte_ranges(pairs))
-                    for rank, pairs in pairs_by_rank.items()
-                }
-            )
-        return all_ranges
-
-    @classmethod
-    def _byte_range_descs(
-        cls,
-        byte_ranges: list[tuple[int, int, int, int]],
-        regions: Sequence[tuple[int, int, int, int]],
-        device_id: int,
-    ) -> tuple[np.ndarray, dict[tuple[int, int, int, int], int], list[int]]:
-        """Nx5 strided descs of each distinct `(region, offset, num_bytes,
-        block_size_ratio)` byte range of a region's blocks, the first desc id
-        of each, and the region of each desc row.
-
-        `regions[i]` is `(base_addr, block_len, block_stride, num_blocks)`; a
-        range moves `num_bytes` from `offset` of each of the
-        `block_size_ratio` units of every block.
+        Each side says where its block list sits in the request, pairing
+        walks positions, and the result names a run shape and the block each
+        side holds it in. A prefix cache hit, a sliding window, DCP striping,
+        a single recurrent state and a different block size are parameters of
+        those two descriptions, not cases here.
         """
-        starts: dict[tuple[int, int, int, int], int] = {}
-        parts = [np.empty((0, 5), dtype=np.uint64)]
-        row_regions: list[int] = []
-        num_descs = 0
-        for byte_range in byte_ranges:
-            if byte_range in starts:
+        assert meta.remote is not None and stage.prepared is not None
+        peer_info = self.transfer_topo.get_engine_info(meta.remote.engine_id)
+        peer_groups = self.remote_group_ids[meta.remote.engine_id]
+        computed = meta.local_num_computed_blocks
+        runs: list[tuple[int, tuple[int, int, int], int, int]] = []
+
+        exchanges_with = self.source_ranks[meta.remote.engine_id]
+        for group, shape in self._run_shapes_by_group(stage).items():
+            # A group moves only with the peer ranks holding its shards:
+            # a replicated state reaches every rank, a sharded cache does
+            # not, and asking the others would name descriptors that were
+            # rightly never prepared.
+            if peer_tensor_parallel_rank not in exchanges_with[group]:
                 continue
-            region, offset, num_bytes, ratio = byte_range
-            base_addr, block_len, stride, num_blocks = regions[region]
-            descs = cls._block_strided_descs(
-                base_addr + offset,
-                num_bytes,
-                block_len // ratio,
-                stride,
-                num_blocks,
-                ratio,
-                device_id,
+            local_blocks = meta.local_block_ids[group]
+            peer_blocks = meta.remote.block_ids[peer_groups[group]]
+            if not len(local_blocks) or not len(peer_blocks):
+                continue
+            local_positions, local_run, peer_positions, peer_run = shape
+            # A group every DCP rank holds whole is not shared out, whatever
+            # its spec declares: one rank serves it entire.
+            # Only actually shared out when DCP is on: otherwise this rank
+            # holds the group's blocks consecutively, however the spec
+            # declares it could be split.
+            sharded = (
+                self.dcp_size > 1
+                and self._group_dcp_sharded[group]
+                and group not in self._dcp_replicated_groups
             )
-            starts[byte_range] = num_descs
-            num_descs += int(descs[:, 4].sum())
-            parts.append(descs)
-            row_regions += [region] * len(descs)
-        return np.concatenate(parts), starts, row_regions
+            # Where our list sits in the request. Under DCP the scheduler's
+            # prefix count fixes it, because a rank's blocks are interleaved
+            # from the first token. Otherwise the two lists end at the same
+            # token -- we hold only the blocks we still need, the peer holds
+            # the whole sequence -- so the start follows from the lengths.
+            local_map = PositionMap.for_slots(
+                units=local_positions,
+                dcp_sharded=sharded,
+                count=len(local_blocks),
+                first_block=computed[group] if group < len(computed) else 0,
+                dcp_size=self.dcp_size,
+                dcp_rank=self.dcp_rank,
+            )
+            peer_map = PositionMap.for_slots(
+                units=peer_positions,
+                dcp_sharded=sharded,
+                count=len(peer_blocks),
+                dcp_size=peer_info.remote_dcp_size,
+                dcp_rank=peer_tensor_parallel_rank % peer_info.remote_dcp_size,
+            )
+            # Blocks allocated past the request's last token hold nothing
+            # to move. The producer says how far it got; for a cache whose
+            # position is a token, that bounds the span directly.
+            stop = min(local_map.stop, peer_map.stop)
+            start = max(local_map.start, peer_map.start)
+            span = range(start, stop)
+            if group in stage.prepared.whole_groups:
+                # The block moves whole: one run per paired block.
+                local_run = peer_run = local_positions
+            for run in split_runs(
+                pair_positions(local_map, peer_map, span), local_run, peer_run
+            ):
+                runs.append(
+                    (
+                        group,
+                        run.alignment,
+                        local_blocks[run.local_slot],
+                        peer_blocks[run.remote_slot],
+                    )
+                )
+        return runs
 
-    @staticmethod
-    def _compute_desc_ids(
+    def _zero_stale_pages(self, meta: ReqMeta) -> None:
+        """Clear what the transfer left behind, once its reads have landed."""
+        if not meta.unwritten_pages or not self.device_kv_caches:
+            return
+        groups = self.kv_cache_config.transfer_groups
+        for group, pages in meta.unwritten_pages.items():
+            if group >= len(groups):
+                continue
+            for name in groups[group].layer_names:
+                cache = self.device_kv_caches.get(name)
+                if cache is None:
+                    continue
+                for page in pages:
+                    if page < cache.shape[0]:
+                        cache[page].zero_()
+
+    def _stale_pages(
+        self,
+        meta: ReqMeta,
         stage: _RemoteStage,
-        remote_rank: int,
-        local_block_ids: BlockIds,
-        remote_block_ids: BlockIds,
-    ) -> tuple[np.ndarray, np.ndarray]:
-        """Local and remote desc ids moving the block ids, both listed per
-        local cache group.
+        runs: Sequence[tuple[int, tuple[int, int, int], int, int]],
+    ) -> dict[int, set[int]]:
+        """Pages of this request's blocks that no run wrote, per group.
 
-        Each byte range moved with the remote rank moves its cache group's
-        blocks, one desc per block, from the start fixed at handshake: one
-        broadcast add per group.
+        A transfer is quantized to the granularity prepared at handshake, so
+        a block the scheduler allocated can be left partly filled. Those
+        bytes still hold the previous request's KV. Which page a position
+        lives in comes from the component's own layout, never from an
+        assumed block shape -- a recurrent cache has one page per block and
+        an attention block may have several.
         """
-        starts = stage.desc_starts[remote_rank]
-        local_ids: list[np.ndarray] = []
-        remote_ids: list[np.ndarray] = []
-        for group, local_blocks in enumerate(local_block_ids):
-            if not len(local_blocks) or group not in starts:
+        shapes = self._run_shapes_by_group(stage)
+        written: dict[int, set[int]] = {}
+        for group, shape, block, _peer in runs:
+            if group not in shapes:
                 continue
-            local_starts, remote_starts = starts[group]
-            # NIXL takes int32 ids without a conversion copy.
-            local_blocks = np.asarray(local_blocks, dtype=np.int32)
-            remote_blocks = np.asarray(remote_block_ids[group], dtype=np.int32)
-            local_ids.append((local_starts[:, None] + local_blocks).ravel())
-            remote_ids.append((remote_starts[:, None] + remote_blocks).ravel())
-        if len(local_ids) == 1:
-            return local_ids[0], remote_ids[0]
-        if not local_ids:
-            empty = np.array([], dtype=np.int32)
-            return empty, empty
-        return np.concatenate(local_ids), np.concatenate(remote_ids)
+            local_positions, local_run, _, _ = shapes[group]
+            rows = max(1, local_positions // local_run)
+            start, _, length = shape
+            first, last = start // local_run, (start + length - 1) // local_run
+            written.setdefault(group, set()).update(
+                block * rows + row for row in range(first, last + 1)
+            )
+        stale: dict[int, set[int]] = {}
+        for group, blocks in enumerate(meta.local_block_ids):
+            if not blocks or group not in shapes:
+                continue
+            local_positions, local_run, _, _ = shapes[group]
+            rows = max(1, local_positions // local_run)
+            touched = written.get(group, set())
+            missing = {
+                block * rows + row
+                for block in blocks
+                for row in range(rows)
+            } - touched
+            if missing:
+                stale[group] = missing
+        return stale
+
+    def _paired_runs_for_push(
+        self,
+        request_id: str,
+        local_block_ids: BlockIds,
+        peer_block_ids: BlockIds,
+        peer_tensor_parallel_rank: int,
+        stage: _RemoteStage,
+    ) -> list[tuple[int, tuple[int, int, int], int, int]]:
+        """The runs a push moves to one peer rank.
+
+        Identical to the pull case but for which side is being filled: this
+        engine holds the produced blocks and the peer the ones receiving
+        them. Both lists name the same positions, so neither side carries a
+        prefix offset here -- the decoder registered the blocks it wants
+        filled, in order.
+        """
+        assert stage.prepared is not None
+        runs: list[tuple[int, tuple[int, int, int], int, int]] = []
+        exchanges_with = self.source_ranks[stage.engine_id]
+        for group, shape in self._run_shapes_by_group(stage).items():
+            if group >= len(local_block_ids) or group >= len(peer_block_ids):
+                continue
+            if peer_tensor_parallel_rank not in exchanges_with[group]:
+                continue
+            mine, theirs = local_block_ids[group], peer_block_ids[group]
+            if not len(mine) or not len(theirs):
+                continue
+            local_positions, local_run, peer_positions, peer_run = shape
+            local_map = PositionMap(0, 1, local_positions, len(mine))
+            peer_map = PositionMap(0, 1, peer_positions, len(theirs))
+            span = range(min(local_map.stop, peer_map.stop))
+            if group in stage.prepared.whole_groups:
+                # The block moves whole: one run per paired block.
+                local_run = peer_run = local_positions
+            import os as _o
+            if _o.environ.get("NIXL_D"):
+                _r = split_runs(
+                    pair_positions(local_map, peer_map, span), local_run, peer_run
+                )
+                with open("/tmp/nd.txt", "a") as fh:
+                    fh.write(
+                        f"g={group} lpos={local_positions} lrun={local_run} "
+                        f"ppos={peer_positions} prun={peer_run}\n"
+                        f"   lblk={list(local_blocks)} pblk={list(peer_blocks)}\n"
+                        f"   lmap(org={local_map.origin},u={local_map.units},"
+                        f"n={local_map.count})=[{local_map.start},{local_map.stop})\n"
+                        f"   pmap(org={peer_map.origin},u={peer_map.units},"
+                        f"n={peer_map.count})=[{peer_map.start},{peer_map.stop})\n"
+                        f"   span={span} nruns={len(_r)}\n"
+                        f"   runs={[(x.local_slot, x.local_offset, x.remote_slot, x.remote_offset, x.length) for x in _r][:8]}\n"
+                    )
+            for run in split_runs(
+                pair_positions(local_map, peer_map, span), local_run, peer_run
+            ):
+                runs.append(
+                    (group, run.alignment, mine[run.local_slot], theirs[run.remote_slot])
+                )
+        return runs
 
     def _compat_backend_name(self) -> str:
         """Attention backend name folded into the compatibility hash.
@@ -1030,6 +1081,16 @@ class NixlBaseConnectorWorker:
         self._group_spec_types = tuple(
             get_representative_spec_type(g) for g in global_transfer_groups
         )
+        # What each group declares about itself. `num_states` is the
+        # positions one block holds -- block_size for attention,
+        # block_size/tokens_per_state for a compressed cache, 1 for a
+        # recurrent state -- and `dcp_sharded` whether DCP shares its blocks
+        # out. Read once here so no later step asks what kind of cache it is.
+        group_specs = [
+            next(iter(g.kv_cache_specs.values())) for g in global_transfer_groups
+        ]
+        self._group_positions = tuple(s.num_states for s in group_specs)
+        self._group_dcp_sharded = tuple(s.dcp_sharded for s in group_specs)
         # MLA drafts running at DCP=1 under a DCP target: a DCP peer holds
         # them in full on every rank.
         self._dcp_replicated_groups = get_dcp_replicated_group_ids(
@@ -1279,18 +1340,21 @@ class NixlBaseConnectorWorker:
         and how many of the stage's ranks push to this one.
         """
         assert self.transfer_topo is not None
-        group_by_layer = self.kv_cache_config.transfer_group_index_by_layer
-        regions = {
-            (self._region_by_layer[name], group_by_layer[name])
-            for layer_names in metadata.region_members
-            for name in layer_names
-            if name in self._region_by_layer
-        }
-        senders = set[int]().union(
-            *self._tp_byte_ranges(
-                metadata, list(regions), remote_tp_size, 1, receiving=True
+        # How many of the peer's ranks send to this one: the ranks its
+        # shards of our components land on.
+        peer_placements = deserialize_placements(metadata.component_placements)
+        senders = {
+            exchange.peer_tensor_parallel_rank
+            for key, here in self._component_placements.items()
+            if (there := peer_placements.get(key)) is not None
+            for exchange in plan_shard_exchange(
+                local_shards_per_rank=here.shards,
+                local_tensor_parallel_size=self.transfer_tp_size,
+                local_tensor_parallel_rank=self.transfer_tp_rank,
+                peer_shards_per_rank=there.shards,
+                peer_tensor_parallel_size=remote_tp_size,
             )
-        )
+        }
         self._push_senders[metadata.engine_id][remote_pp_rank] = len(senders)
         self.transfer_topo.register_remote_engine(
             metadata.engine_id,
@@ -1513,8 +1577,9 @@ class NixlBaseConnectorWorker:
 
     def register_kv_caches(self, kv_caches: KVCacheViews):
         """Register the KV Cache data in nixl."""
-        # Regions are arrays of the kernel blocks the attention kernels split a
-        # cache group's blocks into (hybrid MLA+SSM splits attention, not SSM).
+        # Rebuilt from scratch: a re-registration invalidates every address,
+        # which is what a peer's generation check is there to notice.
+        self._component_placements: dict[tuple[str, str], ComponentPlacement] = {}
         config = self.kv_cache_config
         memory = kv_caches.memory
         self._physical_blocks_per_group = [
@@ -1632,14 +1697,37 @@ class NixlBaseConnectorWorker:
             else:
                 mem_type = self.nixl_memory_type
                 self.device_id = max(cache.get_device(), 0)
-            if cache.ndim == 4 and layer_spec.has_layer_views:
-                block = byte_view(cache)
-            else:
-                block = self._transfer_block(layer_spec, group_id, block_len, layout)
+            block = byte_view(cache)
             self._layer_views[layer_name] = (
                 layer_spec.slice_for_tp_transfer(block),
                 contiguous,
             )
+            # Stage 1: where each of this layer's components lives. A block
+            # of this group spans `physical_blocks` separately addressed
+            # sub-arrays, which is one more sequence axis and nothing else;
+            # no consumer of a placement knows why there are two.
+            for component_name, view in self._layer_views[layer_name][0].items():
+                sequence = SequenceAxes(
+                    (
+                        ((physical_blocks, block_stride),) if physical_blocks > 1 else ()
+                    )
+                    + ((view.shape[_LAYER_DIM_N], view.stride(_LAYER_DIM_N)),)
+                )
+                self._component_placements[layer_name, component_name] = (
+                    ComponentPlacement(
+                        # One block: a component's geometry, not its extent.
+                        meta=ComponentMeta(component_name, view[:1]),
+                        sequence=sequence,
+                        base_addr=base_addr + view.storage_offset(),
+                        block_stride=block_stride * physical_blocks,
+                        num_blocks=num_blocks // physical_blocks,
+                        device_id=self.device_id,
+                        mem_type=mem_type,
+                        row_base_addr=base_addr,
+                        row_bytes=block_len,
+                        row_stride=block_stride,
+                    )
+                )
             # Layers that view the same blocks are one region.
             region = (base_addr, block_len, block_stride, group_id, mem_type)
             if region in regions:
@@ -1742,6 +1830,7 @@ class NixlBaseConnectorWorker:
                 name: serialize_layer_meta_tensors(views)
                 for name, (views, _) in self._layer_views.items()
             },
+            component_placements=serialize_placements(self._component_placements),
         )
         # Wrap metadata in payload with hash for defensive decoding
         assert self.compat_hash is not None
@@ -1782,179 +1871,6 @@ class NixlBaseConnectorWorker:
         agent_metadata.engine_id = self.engine_id
         payload.agent_metadata_bytes = msgspec.msgpack.encode(agent_metadata)
         self._kv_unregistered = False
-
-    @staticmethod
-    def _block_strided_descs(
-        base_addr: int,
-        num_bytes: int,
-        unit_len: int,
-        block_stride: int,
-        num_blocks: int,
-        block_size_ratio: int,
-        device_id: int,
-    ) -> np.ndarray:
-        """Nx5 strided descs of `num_bytes` in each of the `block_size_ratio`
-        units of `unit_len` bytes that `num_blocks` blocks split into.
-
-        Evenly spaced units collapse into one strided desc. In a padded
-        block the units abut only within the block, so each block gets its
-        own.
-        """
-        if block_size_ratio == 1 or block_stride == block_size_ratio * unit_len:
-            stride = block_stride // block_size_ratio
-            count = num_blocks * block_size_ratio
-            return np.array(
-                [[base_addr, num_bytes, device_id, stride, count]], dtype=np.uint64
-            )
-        strided_descs = np.empty((num_blocks, 5), dtype=np.uint64)
-        strided_descs[:, 0] = (
-            base_addr + np.arange(num_blocks, dtype=np.uint64) * block_stride
-        )
-        strided_descs[:, 1] = num_bytes
-        strided_descs[:, 2] = device_id
-        strided_descs[:, 3] = unit_len
-        strided_descs[:, 4] = block_size_ratio
-        return strided_descs
-
-    def _prep_descs(
-        self,
-        nixl_agent_meta: NixlAgentMetadata,
-        remote_tp_rank: int,
-        remote_agent_name: str,
-        block_size_ratio: int,
-        stage: _RemoteStage,
-    ) -> None:
-        """Prepare the local and remote desc lists moving each region pair's
-        byte ranges, one strided desc per range and block. Byte ranges of a
-        cache group that are contiguous on both sides are merged into a single
-        desc (e.g. adjacent TP shards, or layers laid out back to back in a
-        block)."""
-        pairs = stage.pairs
-        remote_split = self._remote_block_splits.get(nixl_agent_meta.engine_id, 1)
-        local_regions = list(
-            zip(
-                self.kv_caches_base_addr[self.engine_id][self.tp_rank],
-                self.block_len_per_layer,
-                self.block_stride_per_layer,
-                self.region_num_blocks,
-            )
-        )
-        num_remote = len(nixl_agent_meta.kv_caches_base_addr)
-        remote_regions = list(
-            zip(
-                nixl_agent_meta.kv_caches_base_addr,
-                nixl_agent_meta.block_lens,
-                nixl_agent_meta.block_strides,
-                stage.region_num_blocks,
-            )
-        )
-        remote_mem_types = (
-            nixl_agent_meta.region_mem_types or [self.nixl_memory_type] * num_remote
-        )
-        # Every range moved, as its address in the first block of each side and
-        # then the region and offset it is at there. Ranges are listed with
-        # those they can coalesce with: of a remote rank and cache group, in
-        # blocks that repeat alike.
-        moved: dict[tuple, list[tuple]] = defaultdict(list)
-        for (remote, local, group), ranges_by_rank in zip(pairs, stage.byte_ranges):
-            ssm = _is_ssm_spec(self._group_spec_types[group])
-            units = (1, 1) if ssm else (block_size_ratio, remote_split)
-            addr, _, *blocks = local_regions[local]
-            remote_addr, _, *remote_blocks = remote_regions[remote]
-            mem_types = self.region_mem_types[local], remote_mem_types[remote]
-            # A block of several units repeats a range in each: those stay
-            # apart.
-            alike: tuple = (local, remote)
-            if units == (1, 1):
-                alike = (*blocks, *remote_blocks, *mem_types)
-            for rank, ranges in ranges_by_rank.items():
-                for offset, remote_offset, num_bytes in ranges:
-                    start = addr + offset, remote_addr + remote_offset
-                    at = (local, offset), (remote, remote_offset)
-                    moved[rank, group, units, alike].append((*start, num_bytes, *at))
-        # Ranges that follow each other on both sides move as one: the shards
-        # a rank holds next to each other, and the pages that the layers of a
-        # cache group hold back to back in a block-outermost block, which
-        # then moves as one desc, not one per layer.
-        # (remote rank, cache group, local and remote byte range) of every
-        # range moved; the local list holds every rank's.
-        xfers = [
-            (rank, group, (*ours, n, ratio), (*theirs, n, split))
-            for (rank, group, (ratio, split), _), ranges in moved.items()
-            for _, _, n, ours, theirs in coalesce_byte_ranges(ranges)
-        ]
-        if not xfers:
-            # e.g. a replica of KV that other ranks push: nothing to prepare.
-            return
-
-        local_ranges = tuple(local_range for _, _, local_range, _ in xfers)
-        if local_ranges not in self._local_desc_lists:
-            descs, starts, row_regions = self._byte_range_descs(
-                list(local_ranges), local_regions, self.device_id
-            )
-            if not self._mixed_mem_types:
-                handle = self.nixl_wrapper.prep_xfer_dlist(
-                    "NIXL_INIT_AGENT", descs, mem_type=self.region_mem_types[0]
-                )
-                self._local_desc_lists[local_ranges] = _LocalDescs(handle, starts)
-            else:
-                # Split by memory type; DRAM descriptors are registered under
-                # CPU device 0.
-                row_is_dram = np.array(
-                    [self.region_mem_types[r] == "DRAM" for r in row_regions],
-                    dtype=bool,
-                )
-                descs[row_is_dram, 2] = 0
-                desc_is_dram = np.repeat(row_is_dram, descs[:, 4].astype(np.int64))
-                desc_pos = np.empty(len(desc_is_dram), dtype=np.int64)
-                for mask in (desc_is_dram, ~desc_is_dram):
-                    desc_pos[mask] = np.arange(int(mask.sum()), dtype=np.int64)
-                dram_handle = None
-                if not self._skip_dram_xfer:
-                    dram_handle = self.nixl_wrapper.prep_xfer_dlist(
-                        "NIXL_INIT_AGENT", descs[row_is_dram], mem_type="DRAM"
-                    )
-                handle = self.nixl_wrapper.prep_xfer_dlist(
-                    "NIXL_INIT_AGENT",
-                    descs[~row_is_dram],
-                    mem_type=self.nixl_memory_type,
-                )
-                self._local_desc_lists[local_ranges] = _LocalDescs(
-                    handle, starts, dram_handle, desc_is_dram, desc_pos
-                )
-        stage.local_descs = local_descs = self._local_desc_lists[local_ranges]
-
-        rank_xfers = [
-            (group, local_range, remote_range)
-            for rank, group, local_range, remote_range in xfers
-            if rank == remote_tp_rank
-        ]
-        descs, remote_starts, _ = self._byte_range_descs(
-            [remote_range for _, _, remote_range in rank_xfers],
-            remote_regions,
-            nixl_agent_meta.device_id,
-        )
-        # Per cache group, the first desc id of each of its ranges on each
-        # side, so a request's desc ids are one add away from its block ids.
-        starts_by_group: dict[int, list[tuple[int, int]]] = defaultdict(list)
-        for group, local_range, remote_range in rank_xfers:
-            starts_by_group[group].append(
-                (local_descs.starts[local_range], remote_starts[remote_range])
-            )
-        rank_starts = stage.desc_starts[remote_tp_rank] = {}
-        for group, group_starts in starts_by_group.items():
-            local_ids, remote_ids = np.array(group_starts, dtype=np.int32).T.copy()
-            rank_starts[group] = (local_ids, remote_ids)
-        paired_mem_types = {remote_mem_types[remote] for remote, _, _ in pairs}
-        if len(paired_mem_types) != 1:
-            raise NotImplementedError(
-                "NIXL pull does not yet support a mixed-memory producer"
-            )
-        if len(descs):
-            handle = self.nixl_wrapper.prep_xfer_dlist(
-                remote_agent_name, descs, mem_type=paired_mem_types.pop()
-            )
-            stage.xfer_side_handles[remote_tp_rank] = handle
 
     def _split_remote_blocks(self, meta: NixlAgentMetadata) -> None:
         """View remote blocks as gcd-sized kernel blocks when the local block
@@ -2175,35 +2091,80 @@ class NixlBaseConnectorWorker:
             self, nixl_agent_meta, remote_tp_size, remote_dcp_size
         )
 
-        # The byte ranges of each block moved with each remote rank, per the
-        # specs. block_size_ratio > 1 moves each local token block as that
-        # many remote ones; recurrent state blocks move whole:
-        # remote:               | 0| 1| 2| 3| 4| 5| 6| 7| 8| 9|10|11|12|
-        # local origin:|          0|          1|          8|         12|
-        # local mapped:| 0| 1| 2| 3| 4| 5| 6| 7| 8| 9|10|11|12|13|14|15|
-        block_size_ratio = transfer_topo.block_size_ratio(nixl_agent_meta.block_size)
-        if not stage.byte_ranges:
-            stage.byte_ranges = self._tp_byte_ranges(
-                nixl_agent_meta,
-                [(local, group) for _, local, group in pairs],
-                remote_tp_size,
-                remote_dcp_size,
-                receiving=self._TRANSFER_MODE == "pull",
-            )
-            # Every stage adds the ranks its cache groups move with.
-            source_ranks = [set(r) for r in self.source_ranks.get(engine_id, [])]
-            source_ranks += [set() for _ in self._group_spec_types[len(source_ranks) :]]
-            for (_, _, group), ranges_by_rank in zip(pairs, stage.byte_ranges):
-                source_ranks[group].update(ranges_by_rank)
-            self.source_ranks[engine_id] = [tuple(sorted(r)) for r in source_ranks]
-        self._prep_descs(
-            nixl_agent_meta,
-            remote_tp_rank,
-            remote_agent_name,
-            block_size_ratio,
-            stage,
+        # Everything this worker can ever exchange with the peer, decided
+        # once: which components match, which slice of each this rank owns,
+        # and one descriptor per run shape. A request afterwards only picks
+        # indices.
+        self._prepare_exchange_with(
+            engine_id, nixl_agent_meta, remote_tp_rank, remote_agent_name, stage
         )
         return remote_agent_name
+
+    def _prepare_exchange_with(
+        self,
+        engine_id: EngineId,
+        nixl_agent_meta: NixlAgentMetadata,
+        peer_tensor_parallel_rank: int,
+        peer_agent_name: str,
+        stage: _RemoteStage,
+    ) -> None:
+        """Match components with a peer and lay out their descriptors.
+
+        Matching is by `(layer, component)`. Cache group indices play no part
+        in it: two engines may cut the same layers into different groups, and
+        the ids are used only to find block tables once a match succeeds.
+        """
+        peer_placements = deserialize_placements(nixl_agent_meta.component_placements)
+        matched = match_placements(
+            self._component_placements, peer_placements, only=set(stage.layers)
+        )
+        if not matched:
+            raise RuntimeError(
+                f"engine {engine_id} holds none of the components of this "
+                f"stage's layers {sorted(stage.layers)[:4]}"
+            )
+        prepared = prepare_exchange(
+            local_placements=self._component_placements,
+            peer_placements=peer_placements,
+            matched=matched,
+            group_of_layer=self.kv_cache_config.transfer_group_index_by_layer,
+            local_tensor_parallel_size=self.transfer_tp_size,
+            local_tensor_parallel_rank=self.transfer_tp_rank,
+            peer_tensor_parallel_size=self.transfer_topo.get_engine_info(
+                engine_id
+            ).remote_tp_size,
+            device_id=self.device_id,
+            receiving=self._TRANSFER_MODE == "pull",
+        )
+        stage.prepared = prepared
+        stage.engine_id = engine_id
+        stage.peer_placements = {k: peer_placements[k] for k in matched}
+
+        # The peer ranks each cache group exchanges with, which the read path
+        # loops over.
+        source_ranks = [set(r) for r in self.source_ranks.get(engine_id, [])]
+        source_ranks += [set() for _ in self._group_spec_types[len(source_ranks) :]]
+        for peer_rank, by_key in prepared.starts.items():
+            for group, _ in by_key:
+                source_ranks[group].add(peer_rank)
+        self.source_ranks[engine_id] = [tuple(sorted(r)) for r in source_ranks]
+
+        if len(prepared.local_descs):
+            stage.local_descs = _LocalDescs(
+                self.nixl_wrapper.prep_xfer_dlist(
+                    "NIXL_INIT_AGENT",
+                    prepared.local_descs,
+                    mem_type=self.region_mem_types[0],
+                ),
+                {},
+            )
+        peer_descs = prepared.peer_descs.get(peer_tensor_parallel_rank)
+        if peer_descs is not None and len(peer_descs):
+            stage.xfer_side_handles[peer_tensor_parallel_rank] = (
+                self.nixl_wrapper.prep_xfer_dlist(
+                    peer_agent_name, peer_descs, mem_type=self.nixl_memory_type
+                )
+            )
 
     def _add_remote_stage(
         self,
@@ -2539,6 +2500,7 @@ class NixlBaseConnectorWorker:
                 self.sync_recved_kv_to_device(req_id, meta)
 
             direct_device_recving.add(req_id)
+            self._zero_stale_pages(meta)
 
             # Post processing for heteroblocksize/layout, and for blocks the
             # transfer clipped. _pair_blocks records the covered
@@ -2902,90 +2864,6 @@ class NixlBaseConnectorWorker:
         if now + self._lease_safety_margin <= lease:
             self._remote_leases[key] = max(lease, now + extension)
 
-    def _pair_blocks(
-        self,
-        engine_id: EngineId,
-        remote_rank: int,
-        group: int,
-        local_block_ids: Sequence[int],
-        remote_group: int,
-        remote_block_ids: Sequence[int],
-        *,
-        num_computed_blocks: int | None = None,
-        num_tokens: int | None = None,
-    ) -> tuple[list[int], list[int], range]:
-        """Pair the transfer blocks a cache group holds of a request with
-        those a remote rank holds of it: those at the same position in the
-        request. A transfer block is a remote kernel block, and a kernel
-        block of ours is `block_size_ratio` of them.
-
-        `local_block_ids` start `num_computed_blocks` into this rank's
-        blocks of the request. Without that count the lists are not shared
-        out by DCP and positions count back from the last token, whose block
-        ends each list: a prefix hit here or sliding-window clipping there
-        can start the two at different tokens.
-
-            ours             | a | b | c |      after a prefix hit on two
-            theirs   | p | q | r | s | t |      pairs (a, r) (b, s) (c, t)
-
-        Given `num_tokens`, the transfer blocks allocated past it stay
-        behind.
-
-        Returns the paired lists and the range they cover of our transfer
-        blocks that the remote rank should hold, which starts past 0 when it
-        lacks some.
-        """
-        assert self.transfer_topo is not None
-        remote_info = self.transfer_topo.get_engine_info(engine_id)
-        ratio = self.transfer_topo.block_size_ratio(remote_info.remote_block_size)
-        per_block = self._physical_blocks_per_group[group] * ratio
-        remote_per_block = self._remote_physical_blocks_per_group[engine_id][
-            remote_group
-        ]
-        local = expand_block_ids(local_block_ids, ratio)
-        remote = np.asarray(remote_block_ids, dtype=np.int64)
-        end = None
-        if num_tokens is not None:
-            end = cdiv(num_tokens, remote_info.remote_block_size)
-        if num_computed_blocks is None:
-            remote_dcp_size, remote_dcp_rank = 1, 0
-            positions = np.arange(-len(local), 0) + round_up(end or 0, per_block)
-            remote_positions = np.arange(-len(remote), 0) + round_up(
-                end or 0, remote_per_block
-            )
-        else:
-            remote_dcp_size = remote_info.remote_dcp_size
-            remote_dcp_rank = remote_rank % remote_dcp_size
-            positions = transfer_block_positions(
-                len(local),
-                per_block,
-                dcp_size=self.dcp_size,
-                dcp_rank=self.dcp_rank,
-                num_computed_blocks=num_computed_blocks,
-            )
-            remote_positions = transfer_block_positions(
-                len(remote),
-                remote_per_block,
-                dcp_size=remote_dcp_size,
-                dcp_rank=remote_dcp_rank,
-            )
-        # Ours that the remote rank holds too, and its own, within the request.
-        wanted = positions // per_block % remote_dcp_size == remote_dcp_rank
-        available = np.ones(len(remote), dtype=bool)
-        if end is not None:
-            wanted &= positions < end
-            available &= remote_positions < end
-        # The same position in the request: the same transfer block.
-        _, ours, theirs = np.intersect1d(
-            positions[wanted], remote_positions[available], return_indices=True
-        )
-        num_wanted = int(wanted.sum())
-        return (
-            local[wanted][ours].tolist(),
-            remote[available][theirs].tolist(),
-            range(num_wanted - len(ours), num_wanted),
-        )
-
     @staticmethod
     def _logical_to_kernel_block_ids(
         block_ids: BlockIds, physical_blocks_per_group: Sequence[int]
@@ -2998,111 +2876,6 @@ class NixlBaseConnectorWorker:
             expand_block_ids(group, num).tolist()
             for group, num in zip(block_ids, physical_blocks_per_group)
         ]
-
-    def _apply_prefix_caching(
-        self,
-        decode_block_ids: BlockIds,
-        prefill_block_ids: BlockIds,
-        decode_physical_per_logical: int,
-        prefill_physical_per_logical: int,
-        prefill_group_ids: Sequence[int] | None = None,
-    ) -> tuple[BlockIds, BlockIds]:
-        """Trim block ID lists so only the uncomputed suffix is transferred.
-
-        Inputs are *kernel* (physical) block IDs, already expanded from logical IDs
-        with each side's physical-per-logical ratio. Both pull and push call this after
-        that expansion so the trim happens at kernel granularity.
-
-        The prefix-cache hit is always on the decode (D) side, so `decode`
-        holds only its uncomputed blocks while prefill (P) holds the full
-        sequence. This is mode-independent: pull passes its own (D) blocks as
-        `decode`, push passes the remote D registration as `decode`.
-
-        For non-Mamba models: end-trim `prefill` to match `decode` count, so
-        already-cached prefix blocks are skipped in the transfer.
-
-        For Mamba hybrid: SSM groups pair state slots by position and FA
-        groups end-trim to the uncomputed suffix when physical-per-logical
-        matches.
-
-        Each decode group `i` pairs with prefill group `prefill_group_ids[i]`,
-        the one holding the same layers on that side (`_pair_regions`); the
-        same group by default. The returned lists are indexed by decode group.
-        """
-        if prefill_group_ids is None:
-            prefill_block_ids = list(prefill_block_ids)
-        else:
-            prefill_block_ids = [prefill_block_ids[g] for g in prefill_group_ids]
-        # Partial prefix cache hit: just transfer uncomputed blocks.
-        # Skip mamba groups — their blocks represent full state (conv+ssm),
-        # not per-token data, so trimming would corrupt the transfer.
-        if not self._has_mamba:
-            for i, prefill_group in enumerate(prefill_block_ids):
-                num_decode_blocks = len(decode_block_ids[i])
-                assert num_decode_blocks <= len(prefill_group)
-                if num_decode_blocks < len(prefill_group):
-                    prefill_block_ids[i] = prefill_group[-num_decode_blocks:]
-        else:
-            # (NOTE: ZhanqiuHu) HeteroTP can cause different kernel block counts
-            # due to logical block rounding.
-            # Example: 640 prompt tokens, kernel_block_size=64
-            #   prefill physical_per_logical=10, decode physical_per_logical=6
-            #   prefill logical ids from kv_transfer_params = [0]
-            #   decode logical ids allocated = [0, 1]
-            #   prefill kernel blocks: [0..9]  (1*10=10)
-            #   decode kernel blocks:  [0..11] (2*6=12)
-            #   actual data blocks = ceil(640/64) = 10, trim both to 10
-            # Vice versa (prefill physical_per_logical=6, decode=10):
-            #   prefill logical ids = [0, 1], decode logical ids = [0]
-            #   prefill kernel blocks: [0..11] (2*6=12)
-            #   decode kernel blocks:  [0..9]  (1*10=10)
-            #   actual data blocks = ceil(640/64) = 10, trim both to 10
-            decode_block_ids = list(decode_block_ids)
-            for i, prefill_group in enumerate(prefill_block_ids):
-                num_decode_blocks = len(decode_block_ids[i])
-                num_prefill_blocks = len(prefill_group)
-                if _is_ssm_spec(self._group_spec_types[i]):
-                    if num_decode_blocks == num_prefill_blocks:
-                        continue
-                    # Only state-bearing slots reach here, normally just one
-                    # (see get_exchange_clipped_blocks). A longer prefill list
-                    # carries earlier positions the decode side already has
-                    # (prefix hit) -> take its tail; a longer decode list holds
-                    # the position D recomputes itself, which gets no prefill
-                    # state.
-                    assert num_decode_blocks - num_prefill_blocks <= 1, (
-                        f"Group {i}: unpairable SSM state slots, "
-                        f"decode={num_decode_blocks} prefill={num_prefill_blocks}"
-                    )
-                    num_blocks = min(num_decode_blocks, num_prefill_blocks)
-                    if num_decode_blocks < num_prefill_blocks:
-                        prefill_block_ids[i] = prefill_group[-num_blocks:]
-                    else:
-                        decode_block_ids[i] = decode_block_ids[i][:num_blocks]
-                elif (
-                    decode_physical_per_logical == prefill_physical_per_logical
-                    and num_decode_blocks < num_prefill_blocks
-                ):
-                    # Partial prefix cache hit for FA group.
-                    prefill_block_ids[i] = prefill_group[-num_decode_blocks:]
-                else:
-                    # TODO Handle prefix caching with different block_sizes
-                    # Allocation rounding legitimately leaves up to
-                    # ppl - 1 trailing dead kernel blocks per side (plus one
-                    # extra decode block for the recomputed final token), so
-                    # the counts may differ by up to the sum of the two
-                    # ratios; anything larger indicates mismatched lists.
-                    max_padding = (
-                        decode_physical_per_logical + prefill_physical_per_logical
-                    )
-                    assert abs(num_decode_blocks - num_prefill_blocks) <= max_padding, (
-                        f"Group {i}: |{num_decode_blocks} - "
-                        f"{num_prefill_blocks}| > {max_padding}"
-                    )
-                    num_blocks = min(num_decode_blocks, num_prefill_blocks)
-                    decode_block_ids[i] = decode_block_ids[i][:num_blocks]
-                    prefill_block_ids[i] = prefill_group[:num_blocks]
-        return decode_block_ids, prefill_block_ids
 
     def get_kv_connector_stats(self) -> KVConnectorStats | None:
         """Get the KV transfer stats for the connector."""

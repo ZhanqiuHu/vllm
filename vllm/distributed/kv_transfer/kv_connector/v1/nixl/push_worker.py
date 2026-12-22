@@ -48,6 +48,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
     NixlBaseConnectorWorker,
     _RemoteStage,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.prepare import (
+    request_indices,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     HB_NOTIF_PREFIX,
     KV_CHECKSUM_NOTIF_PREFIX,
@@ -695,28 +698,16 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         # Prefix caching: D allocated only uncached blocks, so on a partial hit it
         # sends fewer than P's. End-trim P's blocks to that same suffix so we WRITE only
         # the uncomputed tail into D's slots. Runs on kernel ids, post-expansion.
-        remote_block_ids, local_block_ids = self._apply_prefix_caching(
-            decode_block_ids=remote_block_ids,
-            prefill_block_ids=local_block_ids,
-            decode_physical_per_logical=remote_info.remote_physical_blocks_per_logical,
-            prefill_physical_per_logical=self._physical_blocks_per_logical_kv_block,
+        # Push pairs the same way a pull does, with the directions of the
+        # two position maps swapped: this engine holds the produced blocks
+        # and the peer holds the ones being filled.
+        runs = self._paired_runs_for_push(
+            request_id, local_block_ids, remote_block_ids, remote_rank, stage
         )
 
-        local_block_ids = list(local_block_ids)
-        remote_block_ids = list(remote_block_ids)
-        assert len(local_block_ids) == len(remote_block_ids), (
-            f"push group-count mismatch for {request_id}: {len(local_block_ids)} "
-            f"local vs {len(remote_block_ids)} remote groups"
-        )
-        for i in range(len(local_block_ids)):
-            assert len(local_block_ids[i]) == len(remote_block_ids[i]), (
-                f"push block-count mismatch for {request_id} group {i}: "
-                f"{len(local_block_ids[i])} local vs "
-                f"{len(remote_block_ids[i])} remote blocks"
-            )
-
-        local_block_descs_ids, remote_block_descs_ids = self._compute_desc_ids(
-            stage, remote_rank, local_block_ids, remote_block_ids
+        assert stage.prepared is not None
+        local_block_descs_ids, remote_block_descs_ids = request_indices(
+            stage.prepared, remote_rank, runs
         )
         assert len(local_block_descs_ids) == len(remote_block_descs_ids)
         assert stage.local_descs is not None

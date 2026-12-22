@@ -1295,37 +1295,177 @@ def remote_layer_spec(
     return spec
 
 
-def fake_remote_layer_meta_tensors(worker, meta, regions, remote_tp_size: int) -> None:
-    """Give `meta` the views a remote would advertise, where it has none:
-    those of the same model at `remote_tp_size` in blocks of the remote's
-    size, with `worker._fake_remote_kv_heads` KV heads if set. A worker that
-    registered no caches gets its own views too."""
+def _one_block_view(spec, block_len, layout, tokens):
+    """A `[1, H, N, C]` byte view of one block, as a spec lays it out.
+
+    The connector no longer builds synthetic blocks -- a peer declares its
+    own geometry -- so this lives here, for tests that need to stand in for
+    a peer that advertised nothing.
+    """
+    import torch
+
+    from vllm.v1.kv_cache_interface import compute_layer_kv_cache_shape_bytes
+
+    if not spec.has_layer_views:
+        shape: tuple[int, ...] = (1, 1, 1, block_len)
+    else:
+        shape = (1, *compute_layer_kv_cache_shape_bytes(spec, 1, tokens)[1:])
+    block = torch.empty_permuted(shape, layout, dtype=torch.int8, device="meta")
+    return block.as_strided(shape, (block_len, *block.stride()[1:]))
+
+
+def fake_remote_component_placements(worker, meta, remote_tp_size: int) -> None:
+    """Give `meta` the placements a peer would advertise, where it has none.
+
+    Built from the peer's *spec* at its own TP size and block size, the way
+    the peer's own registration would, rather than from byte arithmetic over
+    the advertised arrays. Same components, same meaning, its own geometry.
+    """
     from vllm.distributed.kv_transfer.kv_connector.utils import TransferTopology
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
         _is_ssm_spec,
     )
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.placement import (
+        SerializedPlacement,
+    )
     from vllm.v1.kv_cache_interface import KVCacheLayout
 
-    tp_size = worker.transfer_tp_size
+    if meta.component_placements:
+        return
     layout = KVCacheLayout[meta.kv_cache_layout].layer_view_order
-    # Remote blocks per block of ours.
     ratio = 1
     if isinstance(worker.transfer_topo, TransferTopology):
         ratio = worker.transfer_topo.block_size_ratio(meta.block_size)
     heads = getattr(worker, "_fake_remote_kv_heads", {}).get(meta.engine_id, {})
-    for local, group in regions:
-        name = worker.region_members[local][0]
-        own_spec = worker._layer_specs[name]
-        block_len = worker.block_len_per_layer[local]
-        if name not in worker._layer_views:
-            own = KVCacheLayout[worker.kv_cache_layout].layer_view_order
-            block = worker._transfer_block(own_spec, group, block_len, own)
-            worker._layer_views[name] = (own_spec.slice_for_tp_transfer(block), True)
-        spec = remote_layer_spec(own_spec, tp_size, remote_tp_size, heads.get(name))
-        if not _is_ssm_spec(worker._group_spec_types[group]):
-            spec = replace(spec, block_size=spec.block_size // ratio)
-            block_len //= ratio
-        block = worker._transfer_block(spec, group, block_len, layout)
-        meta.layer_meta_tensors.setdefault(
-            name, serialize_layer_meta_tensors(spec.slice_for_tp_transfer(block))
-        )
+    group_of_layer = worker.kv_cache_config.transfer_group_index_by_layer
+    region_of_layer = {
+        name: region
+        for region, names in enumerate(meta.region_members or [])
+        for name in names
+    }
+
+    placements = []
+    for region, layer_names in enumerate(meta.region_members or []):
+        if region >= len(meta.kv_caches_base_addr):
+            continue
+        for layer in layer_names:
+            own_spec = worker._layer_specs.get(layer)
+            if own_spec is None:
+                continue
+            group = group_of_layer[layer]
+            ssm = _is_ssm_spec(worker._group_spec_types[group])
+            spec = remote_layer_spec(
+                own_spec, worker.transfer_tp_size, remote_tp_size, heads.get(layer)
+            )
+            block_len = meta.block_lens[region]
+            if not ssm:
+                # The peer's own logical block size, not ours scaled: it is
+                # what its block_len and stride were computed from.
+                spec = replace(spec, block_size=meta.block_size)
+            sub_arrays = 1
+            if meta.physical_blocks_per_group and group < len(
+                meta.physical_blocks_per_group
+            ):
+                sub_arrays = max(1, meta.physical_blocks_per_group[group])
+            if ssm:
+                sub_arrays = 1
+            # block_size is the size of one sub-array; sub_arrays multiply
+            # it into the logical block.
+            tokens = 1 if ssm else max(1, spec.block_size)
+            block = _one_block_view(spec, block_len, layout, tokens)
+            sub_stride = meta.block_strides[region]
+            for name, view in spec.slice_for_tp_transfer(block).items():
+                # A peer at a different TP size holds proportionally fewer
+                # shards of whatever this component splits into.
+                here = worker._component_placements.get((layer, name))
+                shards = view.shape[1]
+                if here is not None:
+                    shards = max(
+                        1, here.shards * worker.transfer_tp_size // remote_tp_size
+                    )
+                if shards != view.shape[1]:
+                    view = view[:, :shards]
+                axes = (((sub_arrays, sub_stride),) if sub_arrays > 1 else ()) + (
+                    (view.shape[2], view.stride(2)),
+                )
+                placements.append(
+                    SerializedPlacement(
+                        layer=layer,
+                        component=name,
+                        shape=tuple(view[:1].shape),
+                        strides=tuple(view[:1].stride()),
+                        tp_shard_dim=1,
+                        sequence_axes=axes,
+                        base_addr=meta.kv_caches_base_addr[region]
+                        + view.storage_offset(),
+                        block_stride=sub_stride * sub_arrays,
+                        num_blocks=max(1, meta.num_blocks // sub_arrays),
+                        device_id=meta.device_id,
+                        mem_type="DRAM" if meta.region_mem_types and
+                        meta.region_mem_types[region] == "DRAM" else "VRAM",
+                        row_base_addr=meta.kv_caches_base_addr[region],
+                        row_bytes=meta.block_lens[region],
+                        row_stride=sub_stride,
+                    )
+                )
+    meta.component_placements = placements
+
+
+def desc_ids_for(worker, stage, peer_rank, local_block_ids, peer_block_ids):
+    """Descriptor ids a transfer of these block ids produces.
+
+    Replaces direct calls to the old `_compute_desc_ids`: pairing now decides
+    which runs move, and indices follow from the run shapes prepared at
+    handshake.
+    """
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.prepare import (
+        request_indices,
+    )
+
+    runs = worker._paired_runs_for_push(
+        "test", local_block_ids, peer_block_ids, peer_rank, stage
+    )
+    return request_indices(stage.prepared, peer_rank, runs)
+
+
+def resolve_desc_by_placement(addr, length, placements, block_ids_by_group,
+                              group_of_layer, first_block_by_group=None):
+    """Which (group, request token) a descriptor address names.
+
+    Asks the placements where the bytes are, instead of re-deriving page
+    arithmetic: descriptors are now per component, so one may legitimately
+    start part-way into a block rather than on a page boundary.
+    `first_block_by_group` is the request block each side's list starts at,
+    so both sides report the same absolute token: a consumer's list holds
+    only the blocks it still needs, a producer's holds the whole sequence.
+
+    Returns None when the address belongs to no component of the request.
+    """
+    for (layer, _component), placement in placements.items():
+        span = max(1, placement.num_blocks) * placement.block_stride
+        offset = addr - placement.base_addr
+        if not 0 <= offset < span:
+            continue
+        block, within = divmod(offset, placement.block_stride)
+        group = group_of_layer[layer]
+        ids = list(block_ids_by_group[group])
+        if block not in ids:
+            continue
+        origin = (first_block_by_group or {}).get(group, 0)
+        # A descriptor also carries the shard it moves, so the offset within
+        # a block is the position's plus the shard's.
+        for shard in range(placement.shards):
+            shard_offset = shard * placement.shard_stride
+            for position in range(placement.positions):
+                if placement.sequence.offset(position) + shard_offset == within:
+                    index = origin + ids.index(block)
+                    # A coalesced descriptor spans several positions; report
+                    # how many so a coverage check sees all of them.
+                    per_position = placement.content_bytes * placement.shards
+                    covered = max(1, length // per_position) if per_position else 1
+                    return (
+                        group,
+                        index * placement.positions + position,
+                        min(covered, placement.positions - position),
+                    )
+    return None

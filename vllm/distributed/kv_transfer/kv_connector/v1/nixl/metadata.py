@@ -13,6 +13,9 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
     EngineId,
     SerializedLayerMetaTensors,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.placement import (
+    SerializedPlacement,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorHandshakeMetadata,
     KVConnectorMetadata,
@@ -109,6 +112,9 @@ class NixlAgentMetadata:
     layer_meta_tensors: dict[str, SerializedLayerMetaTensors] = field(
         default_factory=dict
     )
+    # Where every component of every layer lives: the only description of
+    # this engine's memory a peer needs to plan a transfer against it.
+    component_placements: list[SerializedPlacement] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -326,6 +332,11 @@ class ReqMeta:
     # Worker-only, per-group range of the remote-sized sub-blocks of each local
     # group a pull covers. None derives it from the block counts.
     covered_sub_blocks: list[range] | None = None
+    # Blocks of this request that pairing did not write, per cache group.
+    # Transfers are quantized to the granularity prepared at handshake, so
+    # a span can stop short of a block the scheduler allocated; those bytes
+    # are stale until zeroed.
+    unwritten_pages: dict[int, set[int]] | None = None
 
 
 class NixlConnectorMetadata(KVConnectorMetadata):
