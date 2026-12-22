@@ -205,9 +205,6 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
 
         # D-side: track reqs waiting for P to push.
         for req_id, meta in metadata.reqs_to_recv.items():
-            meta.local_physical_block_ids = self._logical_to_kernel_block_ids(
-                meta.local_block_ids, self._physical_blocks_per_group
-            )
             assert meta.remote is not None
             remote_engine_id = meta.remote.engine_id
             # Update last activity from this remote (same as pull), but only for
@@ -221,7 +218,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                 "Num local_block_ids: %s. Num remote_block_ids: %s. ",
                 req_id,
                 remote_engine_id,
-                len(meta.local_physical_block_ids),
+                len(meta.local_block_ids),
                 len(meta.remote.block_ids),
             )
             self._recving_metadata[req_id] = meta
@@ -569,13 +566,8 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
 
         logical_local = self._as_grouped_block_ids(local_block_ids)
         logical_remote = self._as_grouped_block_ids(remote_block_ids)
-        physical_local = self._logical_to_kernel_block_ids(
-            logical_local, self._physical_blocks_per_group
-        )
-
         push_meta = ReqMeta(
             local_block_ids=logical_local,
-            local_physical_block_ids=physical_local,
             tp_size=self.world_size,
             remote=RemoteMeta(
                 block_ids=logical_remote,
@@ -614,12 +606,9 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         engine_id = meta.remote.engine_id
         source_ranks = self.source_ranks[engine_id]
 
-        # Expand D's logical IDs using the ratio learned during the
-        # NIXL handshake. ``meta`` is freshly built by
-        # ``_do_start_push_kv`` so mutating it here is safe.
-        meta.remote.block_ids = self._logical_to_kernel_block_ids(
-            meta.remote.block_ids, self._remote_physical_blocks_per_group[engine_id]
-        )
+        # D's ids stay logical: descriptors are strided by the logical
+        # block, and pairing counts positions, so neither side needs the
+        # peer's sub-block structure.
         stage = self._single_remote_stage(engine_id)
         if not self._groups_match(engine_id):
             raise NotImplementedError(
@@ -647,7 +636,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             )
             handle = self._xfer_blocks(
                 remote_rank=rank,
-                local_block_ids=group_ids(meta.local_physical_block_ids, rank),
+                local_block_ids=group_ids(meta.local_block_ids, rank),
                 remote_block_ids=group_ids(meta.remote.block_ids, rank),
                 request_id=req_id,
                 dst_engine_id=engine_id,

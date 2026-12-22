@@ -2225,7 +2225,7 @@ class NixlBaseConnectorWorker:
         assert self.use_host_buffer
         assert self.copy_blocks is not None
 
-        local_block_ids = meta.local_physical_block_ids
+        local_block_ids = meta.local_block_ids
         # The h2d block copies below are intentionally synchronous.
         with gpu_sync_allowed():
             # NIXL fills each layer's host buffer only at its own group's
@@ -2256,7 +2256,7 @@ class NixlBaseConnectorWorker:
         # The d2h block copies below are intentionally synchronous.
         with gpu_sync_allowed():
             for req_id, meta in metadata.reqs_to_save.items():
-                meta.local_physical_block_ids = self._logical_to_kernel_block_ids(
+                meta.local_block_ids = self._logical_to_kernel_block_ids(
                     meta.local_block_ids, self._physical_blocks_per_group
                 )
                 if logger.isEnabledFor(logging.DEBUG):
@@ -2264,12 +2264,12 @@ class NixlBaseConnectorWorker:
                         "save_load_kv for request[%s] to host xfer buffer."
                         "local_block_ids: %s. ",
                         req_id,
-                        ",".join(map(str, meta.local_physical_block_ids)),
+                        ",".join(map(str, meta.local_block_ids)),
                     )
                 # blocking
                 block_ids = [
                     block_id
-                    for group in meta.local_physical_block_ids
+                    for group in meta.local_block_ids
                     for block_id in group
                 ]
                 self.copy_blocks(
@@ -2521,7 +2521,7 @@ class NixlBaseConnectorWorker:
             )
             if block_size_ratio > 1 or self.enable_permute_local_kv or hetero_ppl:
                 remote_group_ids = self.remote_group_ids[meta.remote.engine_id]
-                for g, local_group in enumerate(meta.local_physical_block_ids):
+                for g, local_group in enumerate(meta.local_block_ids):
                     if not local_group or _is_ssm_spec(self._group_spec_types[g]):
                         continue
                     # Range of remote-sized sub-blocks the transfer covered;
@@ -2543,7 +2543,7 @@ class NixlBaseConnectorWorker:
             # post processing for heterogeneous attention
             if self.enable_heterogeneous_attn_post_process:
                 block_ids_for_heterogeneous_attn_post_process.append(
-                    meta.local_physical_block_ids[0]
+                    meta.local_block_ids[0]
                 )
                 post_processed.add(req_id)
         for (

@@ -1852,7 +1852,6 @@ class TestPushWriterMlaReplication:
 
         return ReqMeta(
             local_block_ids=([100, 101],),
-            local_physical_block_ids=([100, 101],),
             tp_size=1,
             remote=RemoteMeta(
                 block_ids=([200, 201],),

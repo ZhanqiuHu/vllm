@@ -1281,9 +1281,6 @@ def test_whole_row_draft_next_to_split_target_pulls_every_row_byte():
         },
     )
     req = metadata.reqs_to_recv["req"]
-    req.local_physical_block_ids = d._logical_to_kernel_block_ids(
-        req.local_block_ids, d._physical_blocks_per_group
-    )
     d._recving_metadata["req"] = req
     d._read_blocks_for_req("req", req)
     _run_recorded_copies(d.nixl_wrapper)
@@ -1502,9 +1499,6 @@ def test_hetero_ppl_multi_read_writes_stay_within_request_blocks():
         },
     )
     meta = metadata.reqs_to_recv["req-b"]
-    meta.local_physical_block_ids = worker._logical_to_kernel_block_ids(
-        meta.local_block_ids, worker._physical_blocks_per_group
-    )
     worker._recving_metadata["req-b"] = meta
 
     assert isinstance(worker, NixlPullConnectorWorker)
@@ -1684,9 +1678,6 @@ def _run_hetero_case(
         },
     )
     meta = metadata.reqs_to_recv["req-b"]
-    meta.local_physical_block_ids = worker._logical_to_kernel_block_ids(
-        meta.local_block_ids, worker._physical_blocks_per_group
-    )
     worker._recving_metadata["req-b"] = meta
 
     # Sentinel-fill the local KV so untouched bytes are detectable.
@@ -2839,9 +2830,6 @@ def test_real_model_layout_pull_copies_every_page(
         },
     )
     req = metadata.reqs_to_recv["req"]
-    req.local_physical_block_ids = d._logical_to_kernel_block_ids(
-        req.local_block_ids, d._physical_blocks_per_group
-    )
     d._recving_metadata["req"] = req
     d._read_blocks_for_req("req", req)
     assert d.nixl_wrapper.xfers

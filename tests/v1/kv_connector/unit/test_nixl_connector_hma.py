@@ -204,9 +204,6 @@ def test_region_pull_ignores_allocation_padding(
         },
     )
     meta = metadata.reqs_to_recv["request"]
-    meta.local_physical_block_ids = worker._logical_to_kernel_block_ids(
-        local, [local_ratio] * 2
-    )
     worker._read_blocks_for_req("request", meta)
     read = worker._read_blocks_mixed.call_args.kwargs
     source_start = 10 * remote_ratio
@@ -428,7 +425,6 @@ def test_region_pull_completion_zeros_only_own_padding(region_pull_worker):
     worker._recving_metadata = {
         "request": ReqMeta(
             local_block_ids=[[1, 2], [0, 1]],
-            local_physical_block_ids=[[1, 2], [0, 1]],
             tp_size=1,
             remote=RemoteMeta([[3]], "localhost", 1, "P", "request-P"),
         )
@@ -492,7 +488,6 @@ def test_region_pull_completion_report_waits_for_post_processing(
     worker._recving_metadata = {
         "request": ReqMeta(
             local_block_ids=[[1, 2], [0, 1]],
-            local_physical_block_ids=[[1, 2], [0, 1]],
             tp_size=1,
             remote=RemoteMeta([[3]], "localhost", 1, "P", "request-P"),
         )
@@ -1880,7 +1875,6 @@ def test_sync_recved_kv_copies_each_group_own_layers(group_block_ids):
 
     meta = ReqMeta(
         local_block_ids=group_block_ids,
-        local_physical_block_ids=group_block_ids,
         tp_size=1,
     )
     worker.sync_recved_kv_to_device("req", meta)

@@ -55,7 +55,6 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         self._send_heartbeats(metadata)
 
         for req_id, meta in metadata.reqs_to_recv.items():
-            meta.local_physical_block_ids = meta.local_block_ids
             assert meta.remote is not None
             # Remote block IDs are kept logical here; expanded in
             # _read_blocks_for_req using the remote engine's phys ratio.
@@ -65,7 +64,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 "Num local_block_ids: %s. Num remote_block_ids: %s. ",
                 req_id,
                 remote_engine_id,
-                len(meta.local_physical_block_ids),
+                len(meta.local_block_ids),
                 len(meta.remote.block_ids),
             )
             # Full local hits and aborted cleanup only notify P; no recv is awaited.
@@ -134,7 +133,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         clock_offset = self._engine_clock_offset.get(remote.engine_id)
         # No read for a full local hit; no deadline (older peer): read as before.
         if (
-            not meta.local_physical_block_ids
+            not meta.local_block_ids
             or remote.blocks_expiry_time is None
             or clock_offset is None
         ):
@@ -235,7 +234,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             or remote_info.remote_physical_blocks_per_logical
             != self._physical_blocks_per_logical_kv_block
         )
-        local_block_ids = meta.local_physical_block_ids
+        local_block_ids = meta.local_block_ids
         num_groups = len(meta.local_block_ids)
 
         def group_ids(block_ids: BlockIds, rank: int) -> list[list[int]]:

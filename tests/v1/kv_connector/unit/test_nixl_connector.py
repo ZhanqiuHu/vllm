@@ -3606,7 +3606,6 @@ class TestPeerReplacement:
         metadata = NixlConnectorMetadata()
         metadata.reqs_to_recv[req_id or f"{engine_id}-req"] = ReqMeta(
             local_block_ids=(blocks,),
-            local_physical_block_ids=(blocks,),
             tp_size=1,
             remote=RemoteMeta(
                 ([2],), "localhost", 1234, engine_id, f"{engine_id}-prefill"

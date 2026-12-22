@@ -312,8 +312,6 @@ class RemoteMeta:
 @dataclass(slots=True)
 class ReqMeta:
     local_block_ids: BlockIds
-    # To be used when logical block size does not match the kernel block size
-    local_physical_block_ids: BlockIds
     tp_size: int
     dcp_size: int = 1
     # Per-KV-cache-group logical blocks this rank already holds, i.e. its
@@ -380,7 +378,6 @@ class NixlConnectorMetadata(KVConnectorMetadata):
     ) -> ReqMeta:
         return ReqMeta(
             local_block_ids=local_block_ids,
-            local_physical_block_ids=local_block_ids,
             # P workers don't need to receive these from proxy here.
             tp_size=kv_transfer_params.get("tp_size", 1),
             dcp_size=kv_transfer_params.get("dcp_size", 1),
