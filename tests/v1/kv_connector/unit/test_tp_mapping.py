@@ -18,9 +18,9 @@ import pytest
 import torch
 
 from tests.v1.kv_connector.unit.utils import (
-    pair_groups,
-    pair_locals,
-    region_pairs_by_index,
+    desc_ids_for,
+    fake_local_component_placements,
+    fake_remote_component_placements,
     remote_layer_spec,
     remote_stage,
 )
@@ -30,6 +30,10 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     NixlAgentMetadata,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.transfer_ir import (
+    PositionMap,
+    pair_positions,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.validation import (
     validate_csa_linear_tp_layout,
@@ -123,11 +127,11 @@ def _worker(
     worker._group_spec_types = tuple(
         type(spec) for spec in worker._layer_specs.values()
     )
+    worker.dcp_size = dcp_size
+    worker.dcp_rank = tp_rank % dcp_size
     worker.source_ranks = {}
-    worker._remote_block_splits = {}
     worker.kv_cache_layout = "LBHNC"
     worker.use_host_buffer = False
-    worker._layer_views = {}
     worker._test_layers = layers  # type: ignore[attr-defined]
     return worker
 
@@ -174,21 +178,82 @@ def _map(
     remote_dcp_size: int = 1,
     block_size_ratio: int = 1,
 ) -> tuple[int, ...]:
-    """Map `worker` to a remote at `remote_tp_size` holding the same
-    layers, as the handshake does, and return the ranks it reads from."""
-    num_layers = len(worker.region_members)
-    stage = remote_stage(worker, _ENGINE)
-    stage.pairs = pairs = region_pairs_by_index(num_layers, range(num_layers))
-    stage.byte_ranges = ranges = worker._tp_byte_ranges(
-        _remote_meta(worker, remote_tp_size, 4 // block_size_ratio),
-        list(zip(pair_locals(pairs), pair_groups(pairs))),
+    """The peer ranks `worker` exchanges with, at `remote_tp_size`.
+
+    Shard pairing is a property of the two sides' declarations and their TP
+    sizes, so it is asked of `plan_shard_exchange` directly rather than
+    recovered from byte ranges.
+    """
+    from tests.v1.kv_connector.unit.utils import (
+        fake_local_component_placements,
+        fake_remote_component_placements,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.placement import (
+        deserialize_placements,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.sharding import (
+        plan_shard_exchange,
+    )
+
+    fake_local_component_placements(worker)
+    meta = _remote_meta(worker, remote_tp_size, 4 // block_size_ratio)
+    fake_remote_component_placements(worker, meta, remote_tp_size)
+    peer = deserialize_placements(meta.component_placements)
+
+    group_of_layer = worker.kv_cache_config.transfer_group_index_by_layer
+    by_group: list[set[int]] = [set() for _ in worker._group_spec_types]
+    for key, here in worker._component_placements.items():
+        there = peer.get(key)
+        if there is None:
+            continue
+        for exchange in plan_shard_exchange(
+            local_shards_per_rank=here.shards,
+            local_tensor_parallel_size=worker.transfer_tp_size,
+            local_tensor_parallel_rank=worker.transfer_tp_rank,
+            peer_shards_per_rank=there.shards,
+            peer_tensor_parallel_size=max(1, remote_tp_size // remote_dcp_size),
+            receiving=worker._TRANSFER_MODE == "pull",
+            peer_decode_context_parallel_size=remote_dcp_size,
+            local_decode_context_parallel_rank=getattr(worker, "dcp_rank", 0),
+            local_decode_context_parallel_size=getattr(worker, "dcp_size", 1),
+        ):
+            by_group[group_of_layer[key[0]]].add(exchange.peer_tensor_parallel_rank)
+    # Only a rank we handshook with can be read from, so the shard plan is
+    # narrowed to those: it says which ranks hold our bytes, not which ones
+    # this worker talks to.
+    try:
+        reachable = set(
+            worker.transfer_topo.handshake_target_ranks(remote_tp_size, remote_dcp_size)
+        )
+        by_group = [ranks & reachable for ranks in by_group]
+    except (AssertionError, NotImplementedError):
+        # The topology only fans out handshakes between TP sizes that divide
+        # one another; which ranks hold our bytes is a separate question, and
+        # the shard plan answers it for any pair.
+        pass
+    worker.source_ranks[_ENGINE] = [tuple(sorted(ranks)) for ranks in by_group]
+    return tuple(sorted(set().union(*by_group) if by_group else ()))
+
+
+def _peer_byte_ranges(worker, remote_tp_size, peer_rank, block_size=4):
+    """Each region's `(local_offset, peer_offset, nbytes)` runs with a peer."""
+    from tests.v1.kv_connector.unit.utils import (
+        component_byte_ranges,
+        fake_remote_component_placements,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.placement import (
+        deserialize_placements,
+    )
+
+    meta = _remote_meta(worker, remote_tp_size, block_size)
+    fake_remote_component_placements(worker, meta, remote_tp_size)
+    return component_byte_ranges(
+        worker,
+        deserialize_placements(meta.component_placements),
+        peer_rank,
         remote_tp_size,
-        remote_dcp_size,
         receiving=worker._TRANSFER_MODE == "pull",
     )
-    # One cache group per layer.
-    worker.source_ranks[_ENGINE] = [tuple(sorted(r)) for r in ranges]
-    return tuple(sorted(set().union(*ranges)))
 
 
 _GQA = {"model.layers.0.self_attn": 8}
@@ -225,9 +290,7 @@ def test_gqa_draft_under_mla_target_reads_its_heads(
     layers = {"model.layers.0.self_attn": None, "draft_model.layers.0": draft_kv_heads}
     worker = _worker(tp_rank, tp_size, layers)
     (source,) = _map(worker, remote_tp_size)
-    mla_ranges, draft_ranges = (
-        ranges[source] for ranges in remote_stage(worker, _ENGINE).byte_ranges
-    )
+    mla_ranges, draft_ranges = _peer_byte_ranges(worker, remote_tp_size, source)
 
     head_bytes = worker.block_len_per_layer[1]
     assert mla_ranges == [(0, 0, worker.block_len_per_layer[0])]
@@ -333,16 +396,44 @@ def test_pull_reads_each_block_once_from_a_rank_holding_it(
 
         read: Counter[int] = Counter()
         for remote_rank in _map(worker, remote_tp_size, remote_dcp_size):
-            local, remote, _ = worker._pair_blocks(
-                _ENGINE,
-                remote_rank,
-                0,
-                list(local_ids),
-                0,
-                list(range(100, 100 + num_remote_ids)),
-                # Without DCP the pull counts back from the last token.
-                num_computed_blocks=num_computed_blocks if dcp_active else None,
+            # Pairing says whether positions coincide, not which rank should
+            # serve them. A peer that is not DCP-sharded holds every block,
+            # so exactly one of its ranks must be chosen or each block is
+            # read more than once.
+            if not worker.transfer_topo.shares_blocks(remote_rank, remote_dcp_size):
+                continue
+            # Each side says where its blocks sit in the request; pairing
+            # walks positions. One position to a block here, so a slot is
+            # a block.
+            ours = PositionMap.for_slots(
+                units=1,
+                dcp_sharded=True,
+                count=len(list(local_ids)),
+                # Under DCP the prefix count fixes where our blocks sit.
+                # Without it both lists end at the same token, so the start
+                # follows from their lengths.
+                first_block=(
+                    num_computed_blocks
+                    if dcp_active
+                    else max(0, num_remote_ids - len(list(local_ids)))
+                ),
+                dcp_size=dcp_size,
+                dcp_rank=worker.dcp_rank,
             )
+            theirs = PositionMap.for_slots(
+                units=1,
+                dcp_sharded=True,
+                count=num_remote_ids,
+                dcp_size=remote_dcp_size,
+                dcp_rank=remote_rank % remote_dcp_size,
+            )
+            paired = pair_positions(
+                ours,
+                theirs,
+                range(max(ours.start, theirs.start), min(ours.stop, theirs.stop)),
+            )
+            local = [list(local_ids)[run.local_slot] for run in paired]
+            remote = [100 + run.remote_slot for run in paired]
             positions = [worker.dcp_rank + i * dcp_size for i in local]
             assert positions == [
                 remote_rank % remote_dcp_size + (i - 100) * remote_dcp_size
@@ -350,6 +441,17 @@ def test_pull_reads_each_block_once_from_a_rank_holding_it(
             ]
             read.update(positions)
 
+        import os as _o
+
+        if _o.environ.get("NIXL_TP"):
+            with open("/tmp/tp.txt", "a") as fh:
+                fh.write(
+                    f"tp={tp_rank}/{tp_size} dcp={dcp_size} rdcp={remote_dcp_size} "
+                    f"rtp={remote_tp_size} nb={num_blocks} nc={num_computed_blocks} "
+                    f"local_ids={list(local_ids)} nrem={num_remote_ids} "
+                    f"ranks={_map(worker, remote_tp_size, remote_dcp_size)} "
+                    f"read={dict(read)}\n"
+                )
         lacked = [worker.dcp_rank + i * dcp_size for i in local_ids]
         assert all(count == 1 for count in read.values())
         # Blocks allocated past the last token may be left behind.
@@ -372,7 +474,9 @@ class _DescLists:
         return len(self.lists) - 1
 
 
-def _prep(worker: NixlConnectorWorker, remote_tp_size: int) -> _DescLists:
+def _prep(
+    worker: NixlConnectorWorker, remote_tp_size: int, block_size: int = 4
+) -> _DescLists:
     """Prepare the worker's desc lists for every rank of the remote."""
     num_layers = len(worker.region_members)
     worker.engine_id, worker.tp_rank, worker.device_id = "local-engine", 0, 0
@@ -382,13 +486,28 @@ def _prep(worker: NixlConnectorWorker, remote_tp_size: int) -> _DescLists:
     }
     worker._mixed_mem_types = False
     worker.region_mem_types = ["VRAM"] * num_layers
-    worker._local_desc_lists = {}
+    worker.dcp_rank = getattr(worker, "dcp_rank", 0)
+    worker.dcp_size = getattr(worker, "dcp_size", 1)
+    # Placements carry addresses, so rebuild them now the caches have one.
+    worker._component_placements = {}
+    fake_local_component_placements(worker)
     worker.nixl_memory_type = "VRAM"
     stage = remote_stage(worker, _ENGINE)
     stage.region_num_blocks = [8] * num_layers
-    meta = _remote_meta(worker, remote_tp_size)
+    stage.layers = [layer for names in worker.region_members for layer in names]
+    meta = _remote_meta(worker, remote_tp_size, block_size)
+    worker.transfer_topo.register_remote_engine(
+        _ENGINE,
+        EngineTransferInfo(
+            remote_tp_size=remote_tp_size,
+            remote_block_len=meta.block_lens[0],
+            remote_block_size=meta.block_size,
+            remote_physical_blocks_per_logical=1,
+            remote_dcp_size=1,
+        ),
+    )
     for rank in range(remote_tp_size):
-        worker._prep_descs(meta, rank, "remote-agent", 1, stage)
+        worker._prepare_exchange_with(meta.engine_id, meta, rank, "remote-agent", stage)
     return worker.nixl_wrapper
 
 
@@ -404,8 +523,8 @@ def test_head_slices_are_strided_descs_of_one_local_list():
     local, remote_0, remote_1 = lists
     assert local == [[0x1000, half, 0, block, 8], [0x1000 + half, half, 0, block, 8]]
     assert remote_0 == remote_1 == [[0x10_000, half, 0, half, 8]]
-    local_ids, remote_ids = worker._compute_desc_ids(
-        remote_stage(worker, _ENGINE), 1, [[3, 5]], [[2, 4]]
+    local_ids, remote_ids = desc_ids_for(
+        worker, remote_stage(worker, _ENGINE), 1, [[3, 5]], [[2, 4]]
     )
     assert local_ids.tolist() == [8 + 3, 8 + 5]
     assert remote_ids.tolist() == [2, 4]
@@ -427,8 +546,8 @@ def test_mamba_state_is_one_more_region_of_chunked_pages():
         [0x2000, 200, 0, 400, 8],
         [0x2000 + 200, 200, 0, 400, 8],
     ]
-    local_ids, remote_ids = worker._compute_desc_ids(
-        remote_stage(worker, _ENGINE), 1, [[], [6]], [[], [3]]
+    local_ids, remote_ids = desc_ids_for(
+        worker, remote_stage(worker, _ENGINE), 1, [[], [6]], [[], [3]]
     )
     assert local_ids.tolist() == [16 + 6]
     assert remote_ids.tolist() == [3]
@@ -443,10 +562,13 @@ def test_push_writes_replicated_latent_to_every_rank_holding_it():
 
     assert _map(worker, 2) == (0, 1)
     assert worker.source_ranks[_ENGINE] == [(0, 1), (0, 1)]
-    latent_ranges, state_ranges = remote_stage(worker, _ENGINE).byte_ranges
     latent = worker.block_len_per_layer[0]
-    assert latent_ranges == {0: [(0, 0, latent)], 1: [(0, 0, latent)]}
-    assert state_ranges == {0: [(0, 0, 200)], 1: [(200, 0, 200)]}
+    per_rank = [_peer_byte_ranges(worker, 2, rank) for rank in (0, 1)]
+    assert [ranges[0] for ranges in per_rank] == [
+        [(0, 0, latent)],
+        [(0, 0, latent)],
+    ]
+    assert [ranges[1] for ranges in per_rank] == [[(0, 0, 200)], [(200, 0, 200)]]
 
 
 @pytest.mark.parametrize(
@@ -471,7 +593,10 @@ def test_push_decode_waits_for_the_ranks_writing_it(layers, p_tp, d_tp):
         worker = _worker(d_rank, d_tp, layers)
         worker.nixl_wrapper = MagicMock()
         worker._push_senders = defaultdict(dict)
-        worker._add_notif_only_remote_agent(_remote_meta(worker, p_tp), 0, p_tp)
+        meta = _remote_meta(worker, p_tp)
+        fake_local_component_placements(worker)
+        fake_remote_component_placements(worker, meta, p_tp)
+        worker._add_notif_only_remote_agent(meta, 0, p_tp)
         assert worker._push_senders[_ENGINE] == {0: writes[d_rank]}
 
 
@@ -482,8 +607,9 @@ def test_shards_one_remote_rank_holds_together_move_as_one_range():
     assert _map(worker, 3) == (0, 1)
     block = worker.block_len_per_layer[0]
     shard = block // 3
-    assert remote_stage(worker, _ENGINE).byte_ranges == [
-        {0: [(0, 0, shard), (shard, shard, shard)], 1: [(2 * shard, 0, shard)]}
+    assert [_peer_byte_ranges(worker, 3, rank)[0] for rank in (0, 1)] == [
+        [(0, 0, shard), (shard, shard, shard)],
+        [(2 * shard, 0, shard)],
     ]
     local, *_ = _prep(worker, 3).lists
     assert local == [
@@ -493,23 +619,62 @@ def test_shards_one_remote_rank_holds_together_move_as_one_range():
 
 
 def test_smaller_remote_blocks_are_read_by_head():
-    """Each remote rank fills its heads of every smaller block of ours."""
+    """Each remote rank fills its heads of every smaller block of ours.
+
+    Our page holds 8 heads of 4 positions; a remote rank holds 4 of those
+    heads for 2 positions, so each of its blocks fills half of one head's
+    row in ours. One descriptor per (head, half), never a whole page.
+    """
     worker = _worker(0, 1, _GQA)
     assert _map(worker, 2, block_size_ratio=2) == (0, 1)
-    shard = worker.block_len_per_layer[0] // 4
-    assert remote_stage(worker, _ENGINE).byte_ranges == [
-        {0: [(0, 0, shard)], 1: [(shard, 0, shard)]}
+    block = worker.block_len_per_layer[0]
+    head = block // 8  # bytes of one head's 4 positions
+    run = head // 2  # what one remote block of 2 positions fills
+
+    local, remote_0, remote_1 = _prep(worker, 2, block_size=2).lists
+    # One local list serves both ranks: its heads, then theirs.
+    assert local == [
+        [0x1000 + (rank * 4 + h) * head + half * run, run, 0, block, 8]
+        for rank in (0, 1)
+        for half in (0, 1)
+        for h in range(4)
     ]
+    # A remote rank names its own 4 heads; which of our halves they fill is
+    # a block id, not another descriptor.
+    assert (
+        remote_0
+        == remote_1
+        == [
+            [0x10_000 + h * run, run, 0, 4 * run, 8]
+            for _half in (0, 1)
+            for h in range(4)
+        ]
+    )
 
 
 def test_smaller_remote_blocks_fill_a_rank_with_fewer_heads():
-    """A rank holding half the remote's heads reads them into whole
-    sub-blocks of its own, as on main."""
+    """A rank holding half the remote's heads reads them where it holds them.
+
+    We are rank 1 of 2, so our 4 heads are the remote's heads 4-7: every
+    descriptor pair starts half a page into its block.
+    """
     worker = _worker(1, 2, _GQA)
-    meta = _remote_meta(worker, 1, block_size=2)
-    ranges = worker._tp_byte_ranges(meta, [(0, 0)], 1, 1, receiving=True)
-    sub_block = worker.block_len_per_layer[0] // 2
-    assert ranges == [{0: [(0, sub_block, sub_block)]}]
+    assert _map(worker, 1, block_size_ratio=2) == (0,)
+    block = worker.block_len_per_layer[0]
+    head = block // 4
+    run = head // 2
+
+    local, remote = _prep(worker, 1, block_size=2).lists
+    assert local == [
+        [0x1000 + h * head + half * run, run, 0, block, 8]
+        for half in (0, 1)
+        for h in range(4)
+    ]
+    assert remote == [
+        [0x10_000 + (4 + h) * run, run, 0, block, 8]
+        for _half in (0, 1)
+        for h in range(4)
+    ]
 
 
 def test_padded_state_page_moves_without_its_padding():
@@ -518,7 +683,7 @@ def test_padded_state_page_moves_without_its_padding():
     mamba = replace(_sharded_state_spec(), page_size_padded=1024)
     worker = _worker(0, 1, {"mamba": mamba})
     assert _map(worker, 1) == (0,)
-    assert remote_stage(worker, _ENGINE).byte_ranges == [{0: [(0, 0, 400)]}]
+    assert _peer_byte_ranges(worker, 1, 0) == [[(0, 0, 400)]]
 
 
 @pytest.mark.parametrize(

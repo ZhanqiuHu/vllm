@@ -17,6 +17,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorHandshakeMetadata,
     KVConnectorMetadata,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.placement import (
+    SerializedPlacement,
+)
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
@@ -78,8 +81,13 @@ KV_CHECKSUM_NOTIF_PREFIX = b"KV_CHECKSUM:"
 #      slice_for_tp_transfer views
 #  19: Require transfer_id in kv_transfer_params and PUSH_REG for push mode
 #  20: Push WRITE completion notifs can carry KV checksums
+#  21: Advertise component_placements: where every component of every layer
+#      lives, which is the whole of what a peer needs to plan a transfer
+#      against this engine. A peer that does not send them cannot be
+#      matched, so the version gates the handshake rather than letting it
+#      succeed and find nothing to pair.
 #
-NIXL_CONNECTOR_VERSION: int = 20
+NIXL_CONNECTOR_VERSION: int = 21
 
 
 @dataclass(slots=True)
@@ -109,6 +117,9 @@ class NixlAgentMetadata:
     layer_meta_tensors: dict[str, SerializedLayerMetaTensors] = field(
         default_factory=dict
     )
+    # Where every component of every layer lives: the only description of
+    # this engine's memory a peer needs to plan a transfer against it.
+    component_placements: list[SerializedPlacement] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -306,8 +317,6 @@ class RemoteMeta:
 @dataclass(slots=True)
 class ReqMeta:
     local_block_ids: BlockIds
-    # To be used when logical block size does not match the kernel block size
-    local_physical_block_ids: BlockIds
     tp_size: int
     dcp_size: int = 1
     # Per-KV-cache-group logical blocks this rank already holds, i.e. its
@@ -324,8 +333,17 @@ class ReqMeta:
     # and expects it in finished_recving; notify-only recvs must not be reported.
     awaiting_kvs: bool = False
     # Worker-only, per-group range of the remote-sized sub-blocks of each local
-    # group a pull covers. None derives it from the block counts.
-    covered_sub_blocks: list[range] | None = None
+    # The positions of the request each cache group must receive, as the
+    # scheduler computed them: what is needed, less what this rank already
+    # holds. The worker consumes this; it does not reconstruct a span from
+    # block-list lengths, which is one of the authorities that used to
+    # disagree.
+    step_range: dict[int, range] | None = None
+    # Blocks of this request that pairing did not write, per cache group.
+    # Transfers are quantized to the granularity prepared at handshake, so
+    # a span can stop short of a block the scheduler allocated; those bytes
+    # are stale until zeroed.
+    unwritten_pages: dict[int, set[int]] | None = None
 
 
 class NixlConnectorMetadata(KVConnectorMetadata):
@@ -363,7 +381,6 @@ class NixlConnectorMetadata(KVConnectorMetadata):
     ) -> ReqMeta:
         return ReqMeta(
             local_block_ids=local_block_ids,
-            local_physical_block_ids=local_block_ids,
             # P workers don't need to receive these from proxy here.
             tp_size=kv_transfer_params.get("tp_size", 1),
             dcp_size=kv_transfer_params.get("dcp_size", 1),
@@ -390,6 +407,7 @@ class NixlConnectorMetadata(KVConnectorMetadata):
         kv_transfer_params: dict[str, Any],
         local_num_computed_blocks: tuple[int, ...] = (),
         awaiting_kvs: bool = False,
+        step_range: dict[int, range] | None = None,
     ):
         req = self._add_new_req(
             local_block_ids,
@@ -409,4 +427,5 @@ class NixlConnectorMetadata(KVConnectorMetadata):
                 "remote_registration_generation", 0
             ),
         )
+        req.step_range = step_range
         self.reqs_to_recv[request_id] = req

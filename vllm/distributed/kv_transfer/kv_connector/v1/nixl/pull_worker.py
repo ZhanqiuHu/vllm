@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds, EngineId
+from vllm.distributed.kv_transfer.kv_connector.utils import EngineId
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
     NixlBaseConnectorWorker,
     _LocalDescs,
@@ -20,7 +20,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     ReqId,
     ReqMeta,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import _is_attention_spec
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.prepare import (
+    request_indices,
+)
 from vllm.logger import init_logger
 
 if TYPE_CHECKING:
@@ -53,9 +55,6 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         self._send_heartbeats(metadata)
 
         for req_id, meta in metadata.reqs_to_recv.items():
-            meta.local_physical_block_ids = self._logical_to_kernel_block_ids(
-                meta.local_block_ids, self._physical_blocks_per_group
-            )
             assert meta.remote is not None
             # Remote block IDs are kept logical here; expanded in
             # _read_blocks_for_req using the remote engine's phys ratio.
@@ -65,7 +64,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 "Num local_block_ids: %s. Num remote_block_ids: %s. ",
                 req_id,
                 remote_engine_id,
-                len(meta.local_physical_block_ids),
+                len(meta.local_block_ids),
                 len(meta.remote.block_ids),
             )
             # Full local hits and aborted cleanup only notify P; no recv is awaited.
@@ -134,7 +133,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         clock_offset = self._engine_clock_offset.get(remote.engine_id)
         # No read for a full local hit; no deadline (older peer): read as before.
         if (
-            not meta.local_physical_block_ids
+            not meta.local_block_ids
             or remote.blocks_expiry_time is None
             or clock_offset is None
         ):
@@ -235,14 +234,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             or remote_info.remote_physical_blocks_per_logical
             != self._physical_blocks_per_logical_kv_block
         )
-        local_block_ids = meta.local_physical_block_ids
-        num_groups = len(meta.local_block_ids)
-
-        def group_ids(block_ids: BlockIds, rank: int) -> list[list[int]]:
-            return [
-                list(block_ids[g]) if rank in source_ranks[g] else []
-                for g in range(num_groups)
-            ]
+        local_block_ids = meta.local_block_ids
 
         if (
             local_block_ids
@@ -267,118 +259,32 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             )
             return
 
-        remote_block_ids = self._logical_to_kernel_block_ids(
-            meta.remote.block_ids, self._remote_physical_blocks_per_group[engine_id]
-        )
-        meta.remote.block_ids = remote_block_ids
-        # The remote cache group each of ours pairs with (`_pair_regions`).
-        remote_group_ids = self.remote_group_ids[engine_id]
-        # Our blocks of each cache group and the remote's they are read from,
-        # per remote rank.
-        reads: dict[int, tuple[BlockIds, BlockIds]] = {}
-        if not local_block_ids:
-            # A full prefix cache hit reads none: _read_blocks just notifies P.
-            reads = {rank: ([], []) for rank in all_source_ranks}
-        elif not (dcp_active or different_block_sizes):
-            # Both sides hold the same blocks: read the remote's past our
-            # prefix cache hit.
-            local_block_ids, remote_block_ids = self._apply_prefix_caching(
-                decode_block_ids=local_block_ids,
-                prefill_block_ids=remote_block_ids,
-                decode_physical_per_logical=self._physical_blocks_per_logical_kv_block,
-                prefill_physical_per_logical=(
-                    remote_info.remote_physical_blocks_per_logical
-                ),
-                prefill_group_ids=remote_group_ids,
-            )
-            reads = {
-                rank: (
-                    group_ids(local_block_ids, rank),
-                    group_ids(remote_block_ids, rank),
-                )
-                for rank in all_source_ranks
+        # What this request moves with each peer rank. One decision, taken
+        # by pairing positions, replacing the block-list trim, the position
+        # intersect and the empty-list case that each answered it before.
+        runs_by_peer_rank = {
+            rank: {
+                stage.pp_rank: self._paired_runs(meta, rank, stage)
+                for stage in stages.values()
             }
-        else:
-            # DCP and different block sizes pair blocks by their position in
-            # the request (`_pair_blocks`).
-            transfer_group_ids = self.kv_cache_config.transfer_group_ids
-            covered = [range(0)] * num_groups
-            # The blocks past the last token are only left out when the
-            # receive post-process zeroes them.
-            num_tokens = meta.remote.num_tokens if not dcp_active else None
+            for rank in all_source_ranks
+        }
 
-            def blocks_read_from(rank: int, group: int) -> tuple[list[int], list[int]]:
-                """Our blocks of a cache group and the remote rank's blocks
-                they are read from."""
-                remote_group = remote_group_ids[group]
-                local = list(local_block_ids[group])
-                remote = list(remote_block_ids[remote_group])
-                ranks = source_ranks[group]
-                # Every remote rank holds a DCP-replicated group whole: read
-                # it from one.
-                replicated = dcp_active and group in self._dcp_replicated_groups
-                if rank not in ranks or (
-                    replicated and rank != ranks[self.tp_rank % len(ranks)]
-                ):
-                    return [], []
-                # A hybrid model's decode may hold one more state block than
-                # its prefill, for the final token it recomputes:
-                # `_apply_prefix_caching` pairs state blocks.
-                if not _is_attention_spec(self._group_spec_types[group]):
-                    covered[group] = range(len(local))
-                    return local, remote
-                assert not replicated or len(local) <= len(remote), (
-                    f"Group {group}: decode needs {len(local)} blocks, "
-                    f"prefill sent {len(remote)}"
-                )
-                # DCP shares out a request's blocks from its first, so the
-                # blocks in our prefix cache have to be counted.
-                counts_from_first_token = dcp_active and not replicated
-                local, remote, covered[group] = self._pair_blocks(
-                    engine_id,
-                    rank,
-                    group,
-                    local,
-                    remote_group,
-                    remote,
-                    num_computed_blocks=(
-                        meta.local_num_computed_blocks[transfer_group_ids[group]]
-                        if counts_from_first_token
-                        else None
-                    ),
-                    num_tokens=num_tokens,
-                )
-                # Only a DCP-replicated group is read whole. Otherwise the
-                # remote rank may lack blocks we hold: a DCP rank allocates
-                # past the last token, and with different block sizes the
-                # receive post-process zeroes what no read covers.
-                if covered[group].start and replicated:
-                    raise ValueError("Remote KV pages do not cover the requested range")
-                return local, remote
-
-            for rank in all_source_ranks:
-                blocks = [blocks_read_from(rank, group) for group in range(num_groups)]
-                local_ids: BlockIds = [local for local, _ in blocks]
-                remote_ids: BlockIds = [remote for _, remote in blocks]
-                if not dcp_active:
-                    # Attention blocks are paired already; this pairs the state
-                    # blocks.
-                    local_ids, remote_ids = self._apply_prefix_caching(
-                        decode_block_ids=local_ids,
-                        prefill_block_ids=remote_ids,
-                        decode_physical_per_logical=(
-                            self._physical_blocks_per_logical_kv_block
-                        ),
-                        prefill_physical_per_logical=(
-                            remote_info.remote_physical_blocks_per_logical
-                        ),
-                    )
-                reads[rank] = (local_ids, remote_ids)
-            if not dcp_active:
-                meta.covered_sub_blocks = covered
+        # A page is stale only if no rank and no stage wrote it.
+        stale: dict[int, set[int]] | None = None
+        for by_stage in runs_by_peer_rank.values():
+            for stage in stages.values():
+                here = self._stale_pages(meta, stage, by_stage[stage.pp_rank])
+                if stale is None:
+                    stale = here
+                else:
+                    stale = {
+                        g: pages & here.get(g, set()) for g, pages in stale.items()
+                    }
+        meta.unwritten_pages = {g: p for g, p in (stale or {}).items() if p}
 
         # D may have to perform multiple reads from different remote ranks.
-        for rank, (local_ids, remote_ids) in reads.items():
+        for rank, by_stage in runs_by_peer_rank.items():
             logger.debug(
                 "Remote agent %s available, calling _read_blocks"
                 " on remote rank %s with remote block size %s for req %s",
@@ -390,8 +296,9 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             # Read every stage of the remote rank; each holds a slice of the
             # layers when the remote is pipeline-parallel.
             for stage in stages.values():
-                local_block_descs_ids, remote_block_descs_ids = self._compute_desc_ids(
-                    stage, rank, local_ids, remote_ids
+                assert stage.prepared is not None
+                local_block_descs_ids, remote_block_descs_ids = request_indices(
+                    stage.prepared, rank, by_stage[stage.pp_rank]
                 )
                 # Once a read routes the request to failure reporting, the
                 # scheduler may free and reuse its blocks, so no sibling READs
@@ -414,7 +321,9 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         # they can update the request state. Every PP stage of a chosen rank
         # was already read and notified.
         read_ranks = {
-            (stage.pp_rank, rank) for rank in reads for stage in stages.values()
+            (stage.pp_rank, rank)
+            for rank in runs_by_peer_rank
+            for stage in stages.values()
         }
         notif_id = f"{meta.remote.request_id}:{num_consumers}".encode()
         remote_agents = self._remote_agents[meta.remote.engine_id]

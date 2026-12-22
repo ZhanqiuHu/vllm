@@ -3,6 +3,7 @@
 """Base scheduler-side logic for the NIXL connector."""
 
 import ipaddress
+import math
 import threading
 import time
 from dataclasses import replace
@@ -16,7 +17,6 @@ from vllm import envs
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     BlockIds,
     EngineId,
-    clip_ssm_state_blocks,
     sliding_window_transfer_blocks,
     yield_req_data,
 )
@@ -72,6 +72,7 @@ class NixlBaseConnectorScheduler:
             parallel_config.tensor_parallel_size,
             parallel_config.decode_context_parallel_size,
         )
+        self.dcp_size = parallel_config.decode_context_parallel_size
         self.block_size = vllm_config.cache_config.block_size
         self.engine_id: EngineId = engine_id
         self.kv_cache_config = kv_cache_config
@@ -146,19 +147,23 @@ class NixlBaseConnectorScheduler:
         # Requests tracked since the last heartbeat round, sent right away.
         self._new_heartbeat_reqs: set[tuple[EngineId, ReqId]] = set()
 
-        # Blocks of each transfer group's sliding window (0 if none), used to
-        # clip the local attention window.
-        self.blocks_per_sw = [
-            sliding_window_transfer_blocks(g) for g in kv_cache_config.transfer_groups
-        ]
-
-        # Trailing scratch slots that mamba managers co-allocate per request
-        # for speculative decoding; None for non-SSM groups.
-        self._ssm_spec_blocks = [
-            g.manager_config.params.num_speculative_blocks
+        # Which of a request's blocks each transfer group actually keeps,
+        # as (how many trailing blocks, how many scratch slots sit after
+        # them). A sliding window keeps its last `n`; a recurrent cache
+        # keeps the one running state, behind the scratch slots its manager
+        # co-allocates for speculative decoding. None: the group keeps the
+        # whole request.
+        self.transfer_windows: list[tuple[int, int] | None] = [
+            (window, 0)
+            if (window := sliding_window_transfer_blocks(g))
+            else (1, g.manager_config.params.num_speculative_blocks)
             if isinstance(g.manager_config.params, MambaManager.Params)
             else None
             for g in kv_cache_config.transfer_groups
+        ]
+        # Kept for the sliding-window checks that report in blocks.
+        self.blocks_per_sw = [
+            sliding_window_transfer_blocks(g) for g in kv_cache_config.transfer_groups
         ]
 
         # Threshold to decide whether to compute kv cache locally
@@ -348,19 +353,19 @@ class NixlBaseConnectorScheduler:
         # NOTE (NickLucche) This logic is currently handled at the connector level
         # because offloading connectors might want to receive the whole sequence even
         # for SWA groups. We will abstract this logic once the interface is more stable
-        assert len(block_ids) == len(self.blocks_per_sw), (
+        assert len(block_ids) == len(self.transfer_windows), (
             "Number of KV cache groups must match"
         )
         clipped = []
-        for i, blocks in enumerate(block_ids):
-            if n_sw := self.blocks_per_sw[i]:
-                blocks = blocks[-n_sw:]
-            elif (
-                clip_ssm
-                and blocks
-                and (n_spec_blocks := self._ssm_spec_blocks[i]) is not None
-            ):
-                blocks = clip_ssm_state_blocks(blocks, n_spec_blocks)
+        for blocks, window in zip(block_ids, self.transfer_windows):
+            if window is not None and blocks:
+                keep, scratch = window
+                if scratch and not clip_ssm:
+                    # A per-step list has no scratch tail to step over.
+                    clipped.append(blocks)
+                    continue
+                stop = len(blocks) - min(scratch, len(blocks) - 1)
+                blocks = blocks[max(0, stop - keep) : stop]
             clipped.append(blocks)
         return tuple(clipped)
 
@@ -629,6 +634,48 @@ class NixlBaseConnectorScheduler:
                 # Therefore, only pop if `not is_partial`.
                 self._reqs_need_save.pop(req_id)
 
+    def _transfer_span(
+        self, request: "Request", cached: tuple[int, ...]
+    ) -> dict[int, range] | None:
+        """Positions of the request each cache group must receive.
+
+        What the producer holds, less what this rank already has. The
+        worker consumes this and does not reconstruct it: deriving a span
+        from block-list lengths is only correct when both sides cut the
+        sequence the same way, which is exactly what heterogeneous block
+        sizes break.
+        """
+        params = request.kv_transfer_params or {}
+        produced = params.get("remote_num_tokens") or 0
+        if produced <= 0:
+            return None
+        needed = min(produced, request.num_prompt_tokens)
+        groups = self.kv_cache_config.transfer_groups
+        span: dict[int, range] = {}
+        for group, config in enumerate(groups):
+            spec = next(iter(config.kv_cache_specs.values()), None)
+            if spec is None:
+                continue
+            # Positions, in whatever unit this group counts in. A spec says
+            # how many tokens one of its states covers: one for attention,
+            # several when the cache compresses them, a fraction when it
+            # stores several per token. A cache whose states do not follow
+            # the tokens at all holds one block's worth however long the
+            # request is.
+            per_block = spec.num_states
+            total = (
+                math.ceil(needed / spec.tokens_per_state)
+                if spec.tokens_per_state > 0
+                else per_block
+            )
+            # A rank's own blocks are every `dcp_size`-th of the request's,
+            # so a prefix of N of them covers N * dcp_size of the request.
+            stride = self.dcp_size if spec.dcp_sharded else 1
+            prefix = cached[group] * per_block * stride if group < len(cached) else 0
+            if prefix < total:
+                span[group] = range(prefix, total)
+        return span or None
+
     def build_connector_meta(
         self,
         scheduler_output: SchedulerOutput,
@@ -649,6 +696,7 @@ class NixlBaseConnectorScheduler:
                 kv_transfer_params=req.kv_transfer_params,
                 local_num_computed_blocks=cached,
                 awaiting_kvs=awaiting_kvs,
+                step_range=self._transfer_span(req, cached),
             )
 
         if self.use_host_buffer:

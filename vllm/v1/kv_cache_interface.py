@@ -192,6 +192,44 @@ class ManagerConfig:
         return replace(self, params=replace(self.params, **changes))
 
 
+@dataclass(frozen=True, slots=True)
+class ComponentMeta:
+    """One semantic piece of a layer's page, and where it sits in a block.
+
+    A component is what a KV transfer matches on: two engines move bytes
+    between components of the same `(layer, name)`, whatever block size,
+    TP size or packing each side uses. `meta_tensor` is a live `[B, H, N, C]`
+    byte view of a *single* block, so it carries the geometry without
+    carrying an address; `tp_shard_dim` names the axis TP splits.
+
+    Packing is invisible here on purpose. A page that stores two slots per KV
+    head, or groups them head-major, produces a different view and nothing
+    else: no consumer of this type asks how the page was packed.
+    """
+
+    name: str
+    meta_tensor: torch.Tensor
+    tp_shard_dim: int = _LAYER_DIM_H
+
+    @property
+    def dtype(self) -> torch.dtype:
+        return self.meta_tensor.dtype
+
+    @property
+    def shards(self) -> int:
+        """How many pieces TP can cut this component into."""
+        return self.meta_tensor.shape[self.tp_shard_dim]
+
+    @property
+    def positions(self) -> int:
+        """Sequence units one block of this component holds."""
+        return self.meta_tensor.shape[_LAYER_DIM_N]
+
+    @property
+    def contiguous(self) -> bool:
+        return self.meta_tensor.is_contiguous()
+
+
 @dataclass(frozen=True)
 class KVCacheSpec:
     """A base class for specifying the KV cache format of one layer."""

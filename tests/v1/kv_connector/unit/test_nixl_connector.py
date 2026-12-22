@@ -66,7 +66,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
     _LocalDescs,
-    serialize_layer_meta_tensors,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     HeartbeatInfo,
@@ -705,6 +704,42 @@ def _remote_dlist(worker, rank: int) -> np.ndarray:
     return expand_strided_descs(worker.nixl_wrapper.dlists[handle])
 
 
+def _halved_positions(worker):
+    """The worker's own placements, with half the bytes in each position.
+
+    Stands in for a peer that advertises the same layers and the same
+    shards, but whose position means something else.
+    """
+    import dataclasses as _dc
+
+    from tests.v1.kv_connector.unit.utils import fake_local_component_placements
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.placement import (
+        serialize_placements,
+    )
+
+    worker._component_placements = {}
+    fake_local_component_placements(worker)
+    return [
+        _dc.replace(p, shape=(*p.shape[:-1], max(1, p.shape[-1] // 2)))
+        for p in serialize_placements(worker._component_placements)
+    ]
+
+
+def _strided_descs(ranges, regions, device_id) -> np.ndarray:
+    """`(region, offset, length, _)` runs as the Nx5 descs NIXL is given.
+
+    One row moves `length` bytes every `stride` for `count` blocks, which is
+    what the connector prepares; the tests state the runs and compare.
+    """
+    rows = [
+        [regions[region][0] + offset, length, device_id, *regions[region][2:4]]
+        for region, offset, length, _ in ranges
+    ]
+    return (
+        np.array(rows, dtype=np.uint64) if rows else np.empty((0, 5), dtype=np.uint64)
+    )
+
+
 def _whole_block_descs(worker) -> np.ndarray:
     """The strided descs moving every registered region's blocks whole."""
     regions = list(
@@ -716,8 +751,7 @@ def _whole_block_descs(worker) -> np.ndarray:
         )
     )
     ranges = [(r, 0, length, 1) for r, length in enumerate(worker.block_len_per_layer)]
-    descs, _, _ = worker._byte_range_descs(ranges, regions, worker.device_id)
-    return descs
+    return _strided_descs(ranges, regions, worker.device_id)
 
 
 def _use_mla_spec(worker, layer_name: str, block_len: int) -> None:
@@ -758,8 +792,33 @@ def _block_run_descs(worker) -> tuple[np.ndarray, int]:
             if cur is None or cur != prev + 1:
                 ranges.append((region, start - base, prev + 1 - start, 1))
                 start = cur
-    descs, _, _ = worker._byte_range_descs(ranges, regions, worker.device_id)
-    return descs, len(ranges)
+    return _strided_descs(ranges, regions, worker.device_id), len(ranges)
+
+
+def _peer_byte_ranges(worker, meta, *, remote_tp_size, peer_rank):
+    """Each region's `(local offset, peer offset, nbytes)` runs with a peer.
+
+    Recovered from the two sides' placements, which is where the geometry
+    now lives; the connector itself goes straight to descriptors.
+    """
+    from tests.v1.kv_connector.unit.utils import (
+        component_byte_ranges,
+        fake_local_component_placements,
+        fake_remote_component_placements,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.placement import (
+        deserialize_placements,
+    )
+
+    worker._component_placements = {}
+    fake_local_component_placements(worker)
+    fake_remote_component_placements(worker, meta, remote_tp_size)
+    return component_byte_ranges(
+        worker,
+        deserialize_placements(meta.component_placements),
+        peer_rank,
+        remote_tp_size,
+    )
 
 
 def _advertise_one_layer_per_region(worker, *metas: NixlAgentMetadata) -> None:
@@ -1466,9 +1525,8 @@ class TestNixlHandshake:
         _advertise_one_layer_per_region(worker, meta)
 
         # TP 2 rank 1 reads the second half of the TP 1 rank's heads.
-        regions = [(0, 0)]
-        assert worker._tp_byte_ranges(meta, regions, 1, 1, receiving=True) == [
-            {0: [(0, local_block_len, local_block_len)]}
+        assert _peer_byte_ranges(worker, meta, remote_tp_size=1, peer_rank=0) == [
+            [(0, local_block_len, local_block_len)]
         ]
 
     @patch(
@@ -1677,10 +1735,17 @@ class TestNixlHandshake:
         )
         worker.add_remote_agent(meta, remote_tp_size=8)
 
-        mla_ranges, draft_ranges = remote_stage(worker, meta.engine_id).byte_ranges
-        assert mla_ranges == {0: [(0, 0, mla_len)]}
+        per_rank = [
+            _peer_byte_ranges(worker, meta, remote_tp_size=8, peer_rank=rank)
+            for rank in range(8)
+        ]
+        # The latent is replicated, so one rank serves it; the draft's heads
+        # are split, so every rank sends its own.
+        assert [ranges[0] for ranges in per_rank] == [[(0, 0, mla_len)]] + [[]] * 7
         head = draft_len // 8
-        assert draft_ranges == {rank: [(rank * head, 0, head)] for rank in range(8)}
+        assert [ranges[1] for ranges in per_rank] == [
+            [(rank * head, 0, head)] for rank in range(8)
+        ]
 
     @patch(
         "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
@@ -1751,12 +1816,16 @@ class TestNixlHandshake:
         "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
         FakeNixlWrapper,
     )
-    def test_handshake_rejects_wrong_block_len_without_gqa_replication(
+    def test_handshake_rejects_a_peer_holding_something_else(
         self, default_vllm_config, dist_init
     ):
-        """A remote whose blocks hold too few KV heads for its TP size is
-        refused when GQA replication is NOT in effect (32 KV heads, D_TP=4,
-        P_TP=2: head_ratio=4, both sides have >1 head/rank).
+        """A peer whose component does not mean what ours does is refused.
+
+        A block length that disagreed with the peer's head count used to be
+        the way this showed up. A peer now advertises a placement built from
+        its own tensor, so its bytes and its shard count cannot disagree;
+        what two engines can still differ on is what one position of one
+        shard *is*, and that is refused here, before a descriptor exists.
         """
         block_size = maybe_update_block_size(16)
         vllm_config = create_vllm_config(block_size=block_size)
@@ -1806,25 +1875,18 @@ class TestNixlHandshake:
                 attn_backend_name=worker.backend_name,
                 physical_blocks_per_group=[1],
             )
-            # A peer advertises its block geometry through its layer views. Give
-            # it twice the heads in the same bytes, as a P_TP=2 peer holding 16
-            # heads would: its per-rank shard (8 heads) is not ours (2 heads).
+            # A peer advertises its geometry through its placements. Give
+            # it twice the heads in the same bytes, as a P_TP=2 peer holding
+            # 16 heads would: its per-rank shard (8 heads) is not ours (2).
             worker._physical_blocks_per_group = [1]
             layer0 = worker._layer_specs["layer0"]
             assert isinstance(layer0, AttentionSpec)
-            remote_spec = dataclasses.replace(layer0, num_kv_heads=16)
-            layout = KVCacheLayout[bad_meta.kv_cache_layout].layer_view_order
-            remote_block = worker._transfer_block(
-                remote_spec, 0, worker.block_len_per_layer[0], layout
-            )
-            bad_meta.layer_meta_tensors = {
-                "layer0": serialize_layer_meta_tensors(
-                    remote_spec.slice_for_tp_transfer(remote_block)
-                )
-            }
             _advertise_one_layer_per_region(worker, bad_meta)
+            # Same heads, same block, half the bytes in a position: the peer
+            # is holding a different thing under the same name.
+            bad_meta.component_placements = _halved_positions(worker)
 
-            with pytest.raises(NotImplementedError, match="do not shard this layer"):
+            with pytest.raises(ValueError, match="bytes per position"):
                 worker.add_remote_agent(bad_meta, remote_tp_size=2)
 
     @pytest.mark.parametrize(
@@ -2519,13 +2581,32 @@ def test_mixed_memory_local_descriptors_split_by_memory_type():
     worker.region_mem_types = ["DRAM", "VRAM"]
     worker.nixl_memory_type = "VRAM"
     # Both regions move whole 10-byte blocks with remote rank 0.
-    worker._group_spec_types = (AttentionSpec,)
+    worker._group_spec_types = (AttentionSpec, AttentionSpec)
+    worker.transfer_tp_size, worker.transfer_tp_rank = 1, 0
+    worker.dcp_size, worker.dcp_rank = 1, 0
+    worker.source_ranks = {}
+    worker.remote_group_ids = {}
+    worker._physical_blocks_per_group = [1, 1]
+    worker.block_size = 1
+    worker.kv_cache_layout = "LBHNC"
+    worker._layer_specs = {
+        name: AttentionSpec(
+            block_size=1, num_kv_heads=1, head_size=10, dtype=torch.int8
+        )
+        for name in ("dram", "vram")
+    }
+    worker.kv_cache_config = SimpleNamespace(
+        transfer_group_index_by_layer={"dram": 0, "vram": 1}
+    )
+    worker._set_region_layers([["dram"], ["vram"]])
+    worker.transfer_topo = MagicMock()
+    worker.transfer_topo.get_engine_info.return_value = SimpleNamespace(
+        remote_tp_size=1, remote_dcp_size=1
+    )
     stage = remote_stage(worker, "P")
+    stage.layers = ["dram", "vram"]
     stage.pairs = region_pairs_by_index(2)
-    stage.byte_ranges = [{0: [(0, 0, 10)]}] * 2
     stage.region_num_blocks = [2, 2]
-    worker._remote_block_splits = {}
-    worker._local_desc_lists = {}
     worker.nixl_wrapper = MagicMock()
     worker.nixl_wrapper.prep_xfer_dlist.side_effect = [11, 22, 33]
     remote = SimpleNamespace(
@@ -2534,10 +2615,17 @@ def test_mixed_memory_local_descriptors_split_by_memory_type():
         block_lens=[10, 10],
         block_strides=[10, 10],
         region_mem_types=["VRAM", "VRAM"],
+        region_members=[["dram"], ["vram"]],
+        region_num_blocks=[2, 2],
+        physical_blocks_per_group=[1, 1],
+        num_blocks=2,
+        block_size=1,
+        kv_cache_layout="LBHNC",
         device_id=0,
+        component_placements=[],
     )
 
-    worker._prep_descs(remote, 0, "P-agent", 1, stage)
+    worker._prepare_exchange_with(remote.engine_id, remote, 0, "P-agent", stage)
 
     descs = stage.local_descs
     assert descs is not None
@@ -3128,12 +3216,12 @@ def test_shutdown_cleans_up_resources(default_vllm_config, dist_init):
         patch.object(nixl_wrapper, "deregister_memory") as mock_dereg,
     ):
         worker._recving_transfers = {"req1": [123]}
-        # Local desc lists prepared for remote engines, one with a host part.
-        worker._local_desc_lists = {
-            ("a",): _LocalDescs(455, {}),
-            ("b",): _LocalDescs(456, {}, dram_handle=457),
-        }
-        remote_stage(worker, "engine1").xfer_side_handles = {0: 789}
+        # Each stage owns the descriptors it registered: ours, which may
+        # have a host part, and one list per peer rank.
+        remote_stage(worker, "engine0").local_descs = _LocalDescs(455, {})
+        stage = remote_stage(worker, "engine1")
+        stage.local_descs = _LocalDescs(456, {}, dram_handle=457)
+        stage.xfer_side_handles = {0: 789}
         worker._remote_agents = {"engine1": {(0, 0): "agent1"}}
         # _cleanup_remote_engine (called by shutdown) also clears these:
         worker.kv_caches_base_addr["engine1"] = {0: [0xABC]}
@@ -3606,7 +3694,6 @@ class TestPeerReplacement:
         metadata = NixlConnectorMetadata()
         metadata.reqs_to_recv[req_id or f"{engine_id}-req"] = ReqMeta(
             local_block_ids=(blocks,),
-            local_physical_block_ids=(blocks,),
             tp_size=1,
             remote=RemoteMeta(
                 ([2],), "localhost", 1234, engine_id, f"{engine_id}-prefill"
@@ -3636,16 +3723,28 @@ class TestPeerReplacement:
         assert self.worker.get_transfer_results().finished_sending == {"sent"}
         assert not self.worker.get_transfer_results().finished_sending
 
+    def _released(self):
+        """Descriptor lists given back to NIXL so far."""
+        return {c.args[0] for c in self.transport.release_dlist_handle.call_args_list}
+
+    def _stage_handles(self, engine_id):
+        """Every list a stage holds: the peer's, and our own side of it."""
+        stage = remote_stage(self.worker, engine_id)
+        own = stage.local_descs
+        return set(stage.xfer_side_handles.values()) | {
+            h for h in (own.handle, own.dram_handle) if own and h is not None
+        }
+
     def test_cleans_old_peer_after_confirmed_handshake(self):
         self._connect("healthy", host="other-host")
-        old_handle = remote_stage(self.worker, "old").xfer_side_handles[0]
+        old_handles = self._stage_handles("old")
         self.worker.start_load_kv(self._request())
         self._results()
         self.transport.remove_remote_agent.assert_not_called()
 
         self._connect()
         self._results()
-        self.transport.release_dlist_handle.assert_called_once_with(old_handle)
+        assert self._released() == old_handles
         self.transport.remove_remote_agent.assert_called_once_with("old")
         assert set(self.worker._remote_agents) == {"new", "healthy"}
         assert self.worker._engine_by_address == {
@@ -3777,7 +3876,8 @@ class TestPeerReplacement:
         assert result.finished_recving == result.failed_recving == {"old-req"}
         assert self.worker.get_block_ids_with_load_errors() == {1}
         assert ("old" not in self.worker._remote_agents) is (missing is True)
-        assert self.transport.release_dlist_handle.call_count == (missing is True)
+        # Evicting a stage gives back the peer's list and our own.
+        assert bool(self._released()) is (missing is True)
 
     @pytest.mark.parametrize("disconnected", [False, True])
     def test_lost_connection_invalidates_peer_with_metadata(
@@ -3804,7 +3904,7 @@ class TestPeerReplacement:
         result = self._results()
         assert result.finished_recving == result.failed_recving == {"old-req"}
         assert ("old" not in self.worker._remote_agents) is disconnected
-        assert self.transport.release_dlist_handle.call_count == disconnected
+        assert bool(self._released()) is disconnected
         if disconnected:
             self.transport.remove_remote_agent.assert_called_once_with("old")
 
@@ -3812,10 +3912,10 @@ class TestPeerReplacement:
     def test_recovery_rehandshakes_same_id_with_fresh_descriptors(
         self, handshake_fails
     ):
-        old_handle = remote_stage(self.worker, "old").xfer_side_handles[0]
+        old_handles = self._stage_handles("old")
         self._fail_old_peer()
         self._results()
-        self.transport.release_dlist_handle.assert_called_once_with(old_handle)
+        assert self._released() == old_handles
         assert not self.worker._engine_by_address
         with pytest.raises(KeyError):
             self.worker.transfer_topo.get_engine_info("old")
@@ -3835,14 +3935,14 @@ class TestPeerReplacement:
 
         self._connect("old")
         fresh_handle = remote_stage(self.worker, "old").xfer_side_handles[0]
-        assert fresh_handle != old_handle
+        assert fresh_handle not in old_handles
         assert self.worker._engine_by_address == {("localhost", 1234): "old"}
         self.transport.check_xfer_state.return_value = "DONE"
         self.worker.start_load_kv(NixlConnectorMetadata())
         assert self.transport.make_prepped_xfer.call_args.args[3] == fresh_handle
         result = self._results()
         assert result.finished_recving == {"next"} and not result.failed_recving
-        self.transport.release_dlist_handle.assert_called_once_with(old_handle)
+        assert self._released() == old_handles
 
     def test_recovery_drains_reads_and_rejects_new_ones_without_harming_other_peers(
         self,
@@ -3857,7 +3957,7 @@ class TestPeerReplacement:
         self.transport.check_xfer_state.side_effect = lambda h: (
             "ERR" if h == 10 else "PROC"
         )
-        old_handle = remote_stage(self.worker, "old").xfer_side_handles[0]
+        old_handles = self._stage_handles("old")
 
         result = self._results()
         assert not result.finished_recving and not result.failed_recving
@@ -3875,10 +3975,11 @@ class TestPeerReplacement:
         assert set(self.worker._remote_agents) == {"healthy"}
         assert self.worker._recving_transfers == {"healthy-req": [12]}
         self.transport.remove_remote_agent.assert_called_once_with("old")
+        # The stage's lists go back only after its last read has drained.
         calls = self.transport.mock_calls
-        assert calls.index(call.release_xfer_handle(11)) < calls.index(
-            call.release_dlist_handle(old_handle)
-        )
+        assert max(
+            calls.index(call.release_dlist_handle(h)) for h in old_handles
+        ) > calls.index(call.release_xfer_handle(11))
 
     def test_repeated_invalidation_backs_off_before_rehandshake(self):
         # A peer that is invalidated again soon after recovery (eg a persistent
@@ -4717,7 +4818,7 @@ def test_failed_request_skips_kv_postprocessing(
     }
 
     # Use enable_permute_local_kv=True so that
-    # post_process_device_kv_on_receive would be called on the success path,
+    # The success path clears what the transfer left uncovered,
     # making the assertion meaningful (not trivially true).
     block_size = maybe_update_block_size(16)
     vllm_config = create_vllm_config(
@@ -4773,19 +4874,18 @@ def test_failed_request_skips_kv_postprocessing(
         time.sleep(0.1)
         connector.start_load_kv(dummy_ctx)
 
-    # Spy on sync_recved_kv_to_device and post_process_device_kv_on_receive
-    # to verify they are NOT called for the failed request.
+    # A failed request received nothing, so neither the device sync nor
+    # the clearing of what a transfer left uncovered may touch its blocks.
     with (
         patch.object(worker, "sync_recved_kv_to_device") as mock_sync,
-        patch.object(worker, "post_process_device_kv_on_receive") as mock_postprocess,
+        patch.object(worker, "_zero_stale_pages") as mock_postprocess,
     ):
         results = connector.get_transfer_results(finished_req_ids=set())
 
     assert request_id in results.finished_recving
     assert results.failed_recving == {request_id}
 
-    # Critical: KV sync and post-processing must NOT have been called
-    # since no valid KV data was received for the failed request.
+    # Critical: neither may have run, since no valid KV arrived.
     mock_sync.assert_not_called()
     mock_postprocess.assert_not_called()
 

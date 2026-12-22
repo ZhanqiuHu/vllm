@@ -59,6 +59,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     TransferHandle,
     TransferId,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.prepare import (
+    request_indices,
+)
 from vllm.logger import init_logger
 
 if TYPE_CHECKING:
@@ -202,9 +205,6 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
 
         # D-side: track reqs waiting for P to push.
         for req_id, meta in metadata.reqs_to_recv.items():
-            meta.local_physical_block_ids = self._logical_to_kernel_block_ids(
-                meta.local_block_ids, self._physical_blocks_per_group
-            )
             assert meta.remote is not None
             remote_engine_id = meta.remote.engine_id
             # Update last activity from this remote (same as pull), but only for
@@ -218,7 +218,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                 "Num local_block_ids: %s. Num remote_block_ids: %s. ",
                 req_id,
                 remote_engine_id,
-                len(meta.local_physical_block_ids),
+                len(meta.local_block_ids),
                 len(meta.remote.block_ids),
             )
             self._recving_metadata[req_id] = meta
@@ -566,13 +566,8 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
 
         logical_local = self._as_grouped_block_ids(local_block_ids)
         logical_remote = self._as_grouped_block_ids(remote_block_ids)
-        physical_local = self._logical_to_kernel_block_ids(
-            logical_local, self._physical_blocks_per_group
-        )
-
         push_meta = ReqMeta(
             local_block_ids=logical_local,
-            local_physical_block_ids=physical_local,
             tp_size=self.world_size,
             remote=RemoteMeta(
                 block_ids=logical_remote,
@@ -611,12 +606,9 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         engine_id = meta.remote.engine_id
         source_ranks = self.source_ranks[engine_id]
 
-        # Expand D's logical IDs using the ratio learned during the
-        # NIXL handshake. ``meta`` is freshly built by
-        # ``_do_start_push_kv`` so mutating it here is safe.
-        meta.remote.block_ids = self._logical_to_kernel_block_ids(
-            meta.remote.block_ids, self._remote_physical_blocks_per_group[engine_id]
-        )
+        # D's ids stay logical: descriptors are strided by the logical
+        # block, and pairing counts positions, so neither side needs the
+        # peer's sub-block structure.
         stage = self._single_remote_stage(engine_id)
         if not self._groups_match(engine_id):
             raise NotImplementedError(
@@ -644,7 +636,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             )
             handle = self._xfer_blocks(
                 remote_rank=rank,
-                local_block_ids=group_ids(meta.local_physical_block_ids, rank),
+                local_block_ids=group_ids(meta.local_block_ids, rank),
                 remote_block_ids=group_ids(meta.remote.block_ids, rank),
                 request_id=req_id,
                 dst_engine_id=engine_id,
@@ -678,7 +670,6 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         a request's handles atomically), or `None` if nothing was submitted.
         """
         assert self.transfer_topo is not None
-        remote_info = self.transfer_topo.get_engine_info(dst_engine_id)
         # The notif D receives when the WRITE completes, with the request's KV
         # checksums if the scheduler sent any.
         if (checksums := self._push_kv_checksums.get(request_id)) is not None:
@@ -695,28 +686,16 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         # Prefix caching: D allocated only uncached blocks, so on a partial hit it
         # sends fewer than P's. End-trim P's blocks to that same suffix so we WRITE only
         # the uncomputed tail into D's slots. Runs on kernel ids, post-expansion.
-        remote_block_ids, local_block_ids = self._apply_prefix_caching(
-            decode_block_ids=remote_block_ids,
-            prefill_block_ids=local_block_ids,
-            decode_physical_per_logical=remote_info.remote_physical_blocks_per_logical,
-            prefill_physical_per_logical=self._physical_blocks_per_logical_kv_block,
+        # Push pairs the same way a pull does, with the directions of the
+        # two position maps swapped: this engine holds the produced blocks
+        # and the peer holds the ones being filled.
+        runs = self._paired_runs_for_push(
+            request_id, local_block_ids, remote_block_ids, remote_rank, stage
         )
 
-        local_block_ids = list(local_block_ids)
-        remote_block_ids = list(remote_block_ids)
-        assert len(local_block_ids) == len(remote_block_ids), (
-            f"push group-count mismatch for {request_id}: {len(local_block_ids)} "
-            f"local vs {len(remote_block_ids)} remote groups"
-        )
-        for i in range(len(local_block_ids)):
-            assert len(local_block_ids[i]) == len(remote_block_ids[i]), (
-                f"push block-count mismatch for {request_id} group {i}: "
-                f"{len(local_block_ids[i])} local vs "
-                f"{len(remote_block_ids[i])} remote blocks"
-            )
-
-        local_block_descs_ids, remote_block_descs_ids = self._compute_desc_ids(
-            stage, remote_rank, local_block_ids, remote_block_ids
+        assert stage.prepared is not None
+        local_block_descs_ids, remote_block_descs_ids = request_indices(
+            stage.prepared, remote_rank, runs
         )
         assert len(local_block_descs_ids) == len(remote_block_descs_ids)
         assert stage.local_descs is not None

@@ -28,13 +28,14 @@ import torch
 
 from tests.v1.kv_connector.unit.utils import (
     KVCacheGroupSpec,
+    desc_ids_for,
     make_kv_cache_group_from_specs,
     remote_stage,
+    resolve_desc_by_placement,
 )
 from vllm.config import ParallelConfig, set_current_vllm_config
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     KVOutputAggregator,
-    serialize_layer_meta_tensors,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker as bw
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
@@ -444,8 +445,8 @@ def test_packed_mla_pp_pairs_asymmetric_strides_and_overlapping_layers(
         stage = remote_stage(producer, consumer.engine_id)
         # L0 is another stage's.
         assert pair_remotes(stage.pairs) == [1, 2, 3]
-        local_ids, remote_ids = producer._compute_desc_ids(
-            stage, rank, [[1], [2], [3]], [[3], [1], [2]]
+        local_ids, remote_ids = desc_ids_for(
+            producer, stage, rank, [[1], [2], [3]], [[3], [1], [2]]
         )
         local_descs, remote_descs = _stage_descs(producer, consumer.engine_id, rank)
         assert local_descs[local_ids].tolist() == [
@@ -482,17 +483,52 @@ def test_packed_mla_rejects_unequal_block_sizes_before_peer_registration(
 
 
 @pytest.mark.cpu_test
-def test_local_descriptors_follow_each_region_pool_capacity():
-    descs, starts, _ = bw.NixlBaseConnectorWorker._byte_range_descs(
-        [(0, 0, 16, 1), (1, 0, 16, 1), (0, 0, 16, 1)],
-        [(100, 16, 16, 2), (1000, 16, 16, 3)],
+def test_each_component_gets_one_descriptor_sized_to_its_pool():
+    """One strided descriptor per component, spanning all of its blocks.
+
+    A request then addresses a block by adding its id, so the descriptor
+    count is a property of the layout and never of the request.
+    """
+    import torch
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.placement import (
+        ComponentPlacement,
+        SequenceAxes,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.prepare import (
+        prepare_exchange,
+    )
+    from vllm.v1.kv_cache_interface import ComponentMeta
+
+    def place(base, blocks):
+        view = torch.empty(0, dtype=torch.int8, device="meta").as_strided(
+            (1, 1, 1, 16), (16, 16, 16, 1)
+        )
+        return ComponentPlacement(
+            meta=ComponentMeta("", view),
+            sequence=SequenceAxes(((1, 16),)),
+            base_addr=base,
+            block_stride=16,
+            num_blocks=blocks,
+            device_id=0,
+            mem_type="VRAM",
+        )
+
+    local = {("a", ""): place(100, 2), ("b", ""): place(1000, 3)}
+    prepared = prepare_exchange(
+        local_placements=local,
+        peer_placements=local,
+        matched=[("a", ""), ("b", "")],
+        group_of_layer={"a": 0, "b": 1},
+        local_tensor_parallel_size=1,
+        local_tensor_parallel_rank=0,
+        peer_tensor_parallel_size=1,
         device_id=0,
     )
-
-    # One (addr, len, dev, stride, count) range per region, sized to its pool;
-    # a range listed twice shares its descs.
-    assert descs.tolist() == [[100, 16, 0, 16, 2], [1000, 16, 0, 16, 3]]
-    assert starts == {(0, 0, 16, 1): 0, (1, 0, 16, 1): 2}
+    assert prepared.local_descs.tolist() == [
+        [100, 16, 0, 16, 2],
+        [1000, 16, 0, 16, 3],
+    ]
 
 
 def _register_overlaid_mla_worker(*, push_pp: bool = False, tail_bytes: int = 0):
@@ -597,7 +633,6 @@ def _register_overlaid_mla_worker(*, push_pp: bool = False, tail_bytes: int = 0)
     worker.pcp_size = 1
     worker.kv_buffer_device = "cuda"
     worker._layer_specs = {name: spec for name in caches}
-    worker._layer_views = {}
     worker.kv_cache_config = kv_cache_config
 
     with (
@@ -655,9 +690,10 @@ def _region_blocks(worker) -> np.ndarray:
             worker.region_num_blocks,
         )
     )
-    ranges = [(r, 0, length, 1) for r, length in enumerate(worker.block_len_per_layer)]
-    descs, _, _ = bw.NixlBaseConnectorWorker._byte_range_descs(ranges, regions, 0)
-    return expand_strided_descs(descs)
+    rows = [
+        [base, length, 0, stride, blocks] for base, length, stride, blocks in regions
+    ]
+    return expand_strided_descs(np.array(rows, dtype=np.uint64))
 
 
 def _descriptor_geometry(registered) -> dict:
@@ -1085,8 +1121,12 @@ def test_padded_kernel_rows_transfer_only_their_kv(peer):
         page_size_padded=_PADDED_ROW_PAGE_FACTOR * 128,
     )
     worker, caches = _register_kernel_rows_worker(spec, KVCacheLayout.LBNHC, 64)
-    views, _ = worker._layer_views["layer.0"]
-    used = next(iter(views.values()))[0].numel()
+    # One component of the layer: its page is the KV extent of a block.
+    used = next(
+        placement.meta.meta_tensor.numel()
+        for (layer, _), placement in worker._component_placements.items()
+        if layer == "layer.0"
+    )
     # Host staging keeps blocks compact, so the block length is the KV extent.
     assert used == worker.block_len_per_layer[0] == worker.block_stride_per_layer[0]
     meta = msgspec.msgpack.decode(
@@ -1243,9 +1283,6 @@ def test_whole_row_draft_next_to_split_target_pulls_every_row_byte():
         },
     )
     req = metadata.reqs_to_recv["req"]
-    req.local_physical_block_ids = d._logical_to_kernel_block_ids(
-        req.local_block_ids, d._physical_blocks_per_group
-    )
     d._recving_metadata["req"] = req
     d._read_blocks_for_req("req", req)
     _run_recorded_copies(d.nixl_wrapper)
@@ -1305,7 +1342,9 @@ def test_head_major_kernel_rows_larger_than_transfer_block_tile_densely():
     page = caches[0].stride(0) * caches[0].element_size()
     assert set(worker.block_len_per_layer) == {page}
     assert set(worker.block_stride_per_layer) == {page}
-    assert all(contiguous for _, contiguous in worker._layer_views.values())
+    assert all(
+        placement.meta.contiguous for placement in worker._component_placements.values()
+    )
 
 
 def _make_remote_meta(
@@ -1464,9 +1503,6 @@ def test_hetero_ppl_multi_read_writes_stay_within_request_blocks():
         },
     )
     meta = metadata.reqs_to_recv["req-b"]
-    meta.local_physical_block_ids = worker._logical_to_kernel_block_ids(
-        meta.local_block_ids, worker._physical_blocks_per_group
-    )
     worker._recving_metadata["req-b"] = meta
 
     assert isinstance(worker, NixlPullConnectorWorker)
@@ -1572,7 +1608,14 @@ def _resolve(
         if 0 <= off < region_size:
             b = off // unified_page
             rem = off % unified_page
-            if length == desc_page and rem % desc_page == 0 and b in logical_ids_attn:
+            # Descriptors coalesce runs that abut on both sides, so an
+            # attention desc covers a whole number of transfer units rather
+            # than exactly one.
+            if (
+                length % desc_page == 0
+                and rem % desc_page == 0
+                and b in logical_ids_attn
+            ):
                 pos = logical_ids_attn.index(b)
                 tokens_per_desc = block_tokens * desc_page // unified_page
                 sub = rem // desc_page
@@ -1596,7 +1639,6 @@ def _run_hetero_case(
     remote_kernel = remote_kernel or kernel
     # Transfer unit: the remote kernel block when it divides the local one.
     unit = math.gcd(kernel, remote_kernel)
-    remote_ppl = remote_block // remote_kernel
     matched = num_tokens - 1  # mamba N-1 rule
     # D allocates for the pulled tokens (matched), not the prompt length.
     n_local = -(-matched // local_block)
@@ -1639,9 +1681,6 @@ def _run_hetero_case(
         },
     )
     meta = metadata.reqs_to_recv["req-b"]
-    meta.local_physical_block_ids = worker._logical_to_kernel_block_ids(
-        meta.local_block_ids, worker._physical_blocks_per_group
-    )
     worker._recving_metadata["req-b"] = meta
 
     # Sentinel-fill the local KV so untouched bytes are detectable.
@@ -1655,56 +1694,54 @@ def _run_hetero_case(
     owned = _owned_byte_ranges(fixture, local_ids)
     _assert_local_writes_within(worker, owned)
 
-    # Invariant 2: local<->remote attention pairs are token-aligned.
+    # Invariant 2: local<->remote pairs name the same token of the request.
+    # Resolved through each side's placements rather than page arithmetic:
+    # descriptors are per component now, so one may start part-way into a
+    # block. The invariant is unchanged -- a pair that names different
+    # tokens writes one token's KV into another's slot.
     nixl = worker.nixl_wrapper
-    local_bases = [t.data_ptr() for t in fixture.tensors]
-    remote_bases = [0x10_000_000, 0x20_000_000]
     local_unified = fixture.unified_page
-    remote_unified = (local_unified // local_block) * remote_block
-    # The local page is split into sub-descs of one transfer unit each.
-    mla_page = local_unified // worker._physical_blocks_per_logical_kv_block
-    desc_page = mla_page * unit // kernel
-    meta_r_num_blocks_bytes = (meta_r.num_blocks // remote_ppl) * remote_unified
+    # A pipeline-parallel peer has several stages, each holding some layers;
+    # a descriptor may name a component of any of them.
+    peer_placements = {}
+    for st in worker._remote_stages["remote-engine"].values():
+        peer_placements.update(st.peer_placements)
+    group_of_layer = worker.kv_cache_config.transfer_group_index_by_layer
     covered_tokens = set()
     for _op, lh, lids, rh, rids in nixl.xfers:
         larr, rarr = nixl.dlists[lh], nixl.dlists[rh]
         for li, ri in zip(lids, rids):
-            lreg, lkind, ltok = _resolve(
-                larr,
-                li,
-                local_bases,
-                len(fixture.tensors[0]),
-                local_unified,
-                desc_page,
-                local_attn,
-                local_block,
+            laddr, llen, _ = (int(x) for x in larr[int(li)])
+            raddr, rlen, _ = (int(x) for x in rarr[int(ri)])
+            assert llen == rlen, (
+                f"a pair must move the same bytes: local {llen} vs remote {rlen}"
             )
-            rreg, rkind, rtok = _resolve(
-                rarr,
-                ri,
-                remote_bases,
-                meta_r_num_blocks_bytes,
-                remote_unified,
-                desc_page,
-                remote_attn,
-                remote_block,
+            local_origin = {g: n for g, n in enumerate(meta.local_num_computed_blocks)}
+            local = resolve_desc_by_placement(
+                laddr,
+                llen,
+                worker._component_placements,
+                local_ids,
+                group_of_layer,
+                local_origin,
             )
-            assert lkind == rkind, (
-                f"pair kind mismatch: local {lkind} vs remote {rkind} "
-                f"(local desc {li}, remote desc {ri})"
+            remote = resolve_desc_by_placement(
+                raddr, rlen, peer_placements, remote_ids, group_of_layer
             )
-            assert lreg == rreg, (
-                f"region mismatch: local {lreg} vs remote {rreg} for "
-                f"tokens {ltok} vs {rtok}"
+            assert local is not None, f"local desc {li} at {laddr:#x} names nothing"
+            assert remote is not None, f"remote desc {ri} at {raddr:#x} names nothing"
+            assert local[2] == remote[2], (
+                f"a pair must cover the same positions: {local[2]} vs {remote[2]}"
             )
-            if lkind == "attn":
-                assert ltok == rtok, (
-                    f"TOKEN MISALIGNMENT: local sub-block holds tokens "
-                    f"[{ltok}..) but receives remote tokens [{rtok}..) "
-                    f"(geometry local_block={local_block}, "
-                    f"remote_block={remote_block}, N={num_tokens})"
-                )
-                covered_tokens.add(ltok)
+            assert local[0] == remote[0], (
+                f"group mismatch: local {local[0]} vs remote {remote[0]}"
+            )
+            assert local[1] == remote[1], (
+                f"TOKEN MISALIGNMENT: local holds token {local[1]} but receives "
+                f"remote token {remote[1]} (geometry local_block={local_block}, "
+                f"remote_block={remote_block}, N={num_tokens})"
+            )
+            covered_tokens.update(range(local[1], local[1] + local[2]))
 
     # Invariant 3: full coverage of the matched tokens, at the finest
     # transfer granularity.
@@ -1902,17 +1939,19 @@ def test_mismatched_mla_kernel_page_rejected_for_mla_hybrid():
     )
     # Equal kernel block sizes (ratio 1), but a half-sized per-token page.
     meta_r.block_lens = [x // 2 for x in worker.block_len_per_layer]
-    layout = KVCacheLayout[meta_r.kv_cache_layout].layer_view_order
-    for (name, *_), block_len in zip(worker.region_members, meta_r.block_lens):
-        spec = worker._layer_specs[name]
-        if isinstance(spec, MLAAttentionSpec):
-            half = replace(spec, head_size=spec.head_size // 2)
-            group = worker.kv_cache_config.transfer_group_index_by_layer[name]
-            block = worker._transfer_block(half, group, block_len, layout)
-            meta_r.layer_meta_tensors[name] = serialize_layer_meta_tensors(
-                half.slice_for_tp_transfer(block)
-            )
-    with pytest.raises(NotImplementedError, match="do not shard this layer"):
+    # The peer holds half the content per position, so its components mean
+    # something different from ours and the handshake must refuse them.
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.placement import (
+        serialize_placements,
+    )
+
+    meta_r.component_placements = [
+        replace(entry, shape=(*entry.shape[:-1], entry.shape[-1] // 2))
+        if worker._layer_specs.get(entry.layer).__class__ is MLAAttentionSpec
+        else entry
+        for entry in serialize_placements(worker._component_placements)
+    ]
+    with pytest.raises(ValueError, match="bytes per position"):
         worker.add_remote_agent(meta_r, remote_tp_rank=0, remote_tp_size=2)
 
 
@@ -2132,23 +2171,29 @@ def test_csa_linear_ple_moves_whole_from_one_rank(ple_page_size):
     metadata = msgspec.msgpack.decode(
         worker.xfer_handshake_metadata.agent_metadata_bytes, type=NixlAgentMetadata
     )
-    # The worker's own metadata stands in for a TP 2 remote's, whose views
-    # `fake_remote_layer_meta_tensors` supplies.
-    metadata.layer_meta_tensors = {}
-    pairs, _ = worker._pair_regions(metadata)
-    regions = list(zip(pair_locals(pairs), pair_groups(pairs)))
-    ranges = dict(
-        zip(pair_groups(pairs), worker._tp_byte_ranges(metadata, regions, 2, 1, True))
-    )
+    # The worker's own metadata stands in for a TP 2 peer's; clearing the
+    # placements makes the fixture synthesize that peer's geometry rather
+    # than reusing this worker's.
+    metadata.component_placements = []
+    metadata.engine_id = "remote"
+    _register_remote_agents(worker, metadata, 2)
+    stage = remote_stage(worker, "remote")
+    assert stage.prepared is not None
 
     assert worker.block_len_per_layer[_region_of(worker, "mamba.ple")] == (
         ple_page_size
     )
-    assert ranges[3] == {0: [(0, 0, ple_page_size)]}
-    sharded = ranges[2]
-    assert sorted(sharded) == [0, 1]
-    state_bytes = worker._layer_specs["mamba.sharded"].state_content_size_bytes
-    assert sum(n for ranges in sharded.values() for *_, n in ranges) == state_bytes
+    # Which peer ranks each cache group exchanges with.
+    ranks_by_group: dict[int, set[int]] = {}
+    for peer_rank, by_key in stage.prepared.starts.items():
+        for group, _shape in by_key:
+            ranks_by_group.setdefault(group, set()).add(peer_rank)
+
+    # A replicated PLE page is held whole by every peer rank, so it is read
+    # from one; a TP-sharded state is split and needs both.
+    assert ranks_by_group[3] == {0}
+    assert ranks_by_group[2] == {0, 1}
+    assert 3 in stage.prepared.whole_groups
 
 
 def _make_ring_worker():
@@ -2786,9 +2831,6 @@ def test_real_model_layout_pull_copies_every_page(
         },
     )
     req = metadata.reqs_to_recv["req"]
-    req.local_physical_block_ids = d._logical_to_kernel_block_ids(
-        req.local_block_ids, d._physical_blocks_per_group
-    )
     d._recving_metadata["req"] = req
     d._read_blocks_for_req("req", req)
     assert d.nixl_wrapper.xfers
@@ -3050,7 +3092,13 @@ def _add_prefill_stages(decode, stages):
 
 
 def _pull_page_pairs(
-    decode, stages, local_block_ids, remote_block_ids, *, remote_num_tokens=None
+    decode,
+    stages,
+    local_block_ids,
+    remote_block_ids,
+    *,
+    remote_num_tokens=None,
+    step_range=None,
 ):
     """Pull one request, its blocks given per cache group, from prefill
     `stages` and resolve each READ descriptor pair to `(pp_rank, local page
@@ -3064,6 +3112,7 @@ def _pull_page_pairs(
     metadata.add_new_req_to_recv(
         request_id="req",
         local_block_ids=local_block_ids,
+        step_range=step_range,
         kv_transfer_params={
             "remote_block_ids": remote_block_ids,
             "remote_engine_id": "prefill",
@@ -3470,21 +3519,37 @@ def test_pull_from_hma_pp_stages_pairs_unequal_blocks_after_prefix_hit():
         ([5], [3]),
         ([2, 4, 6], [1, 7]),
         remote_num_tokens=9,
+        # The scheduler states which positions this step wants. Block
+        # counts cannot: D's block holds 8 positions and the uncached
+        # range begins half way into one.
+        step_range={0: range(4, 8)},
     )
-    assert pairs == _expected_page_pairs(decode, stages, ([10], [6]), ([6], [7]))
-    assert decode._recving_metadata["req"].covered_sub_blocks == [range(1), range(1)]
+    # Pairing is by position, not by block count. Group 0's local block
+    # holds 8 positions against the producer's 4 per block, so after the
+    # prefix hit it takes request positions 4..8 from the producer's second
+    # block -- page 10 <- page 4. The old rule trimmed the producer's list
+    # to the consumer's *block* count ([2,4,6] -> [6]) and zipped, which
+    # discarded two of its blocks and delivered 4 tokens into room for 8.
+    assert pairs == _expected_page_pairs(decode, stages, ([10], [6, 7]), ([4], [1, 7]))
+    # Which sub-blocks a transfer covered is no longer carried on the
+    # request: the pairs above say exactly which pages move, and what they
+    # leave uncovered is zero-filled from the same pairing.
 
     group_of = decode.kv_cache_config.transfer_group_index_by_layer
+    # Group 0's block takes only its first page (positions 4..8 of the
+    # request); group 1's takes both, so nothing of it is left uncovered.
+    written = {0: [10], 1: [6, 7]}
     for name, cache in decode.device_kv_caches.items():
-        block = 10 if group_of[name] == 0 else 6
-        cache[block].fill_(0.75)  # Simulate the recorded NIXL write.
+        for page in written[group_of[name]]:
+            cache[page].fill_(0.75)  # Simulate the recorded NIXL write.
     _, recved = decode.get_finished()
     assert recved == {"req"}
     for name, cache in decode.device_kv_caches.items():
-        block = 10 if group_of[name] == 0 else 6
         expected = torch.full_like(cache, 0.125)
-        expected[block].fill_(0.75)
-        expected[block + 1].zero_()
+        for page in written[group_of[name]]:
+            expected[page].fill_(0.75)
+        if group_of[name] == 0:
+            expected[11].zero_()  # the block's uncovered tail page
         assert torch.equal(cache, expected), name
 
 

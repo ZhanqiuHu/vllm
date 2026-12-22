@@ -10,12 +10,10 @@ from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
-import numpy as np
 import pytest
 import torch
 
 from tests.v1.attention.utils import MockMambaBuilder
-from tests.v1.core.utils import uniform_spec
 from tests.v1.kv_connector.unit.utils import (
     KVCacheGroupSpec,
 )
@@ -51,41 +49,150 @@ from .utils import (
     make_nixl_push_scheduler,
     make_nixl_scheduler,
     maybe_update_block_size,
-    pair_groups,
     pair_locals,
     region_pairs_by_index,
     remote_stage,
 )
 
 
-def _whole_block_descs(worker, ranks=(0,)) -> None:
-    """Move every paired block whole with `ranks`, region `i`'s blocks at
-    desc ids `100 * i` onward on both sides."""
-    stage = remote_stage(worker, "P")
-    pairs = stage.pairs
-    block_len = worker.block_len_per_layer[0]
-    stage.byte_ranges = [{r: [(0, 0, block_len)] for r in ranks}] * len(
-        pair_locals(pairs)
+def _positions_read(worker, read, local_ids, remote_ids, first_block_by_group=None):
+    """The request positions a read covers, per side.
+
+    Descriptor ids number runs, not pages, so a test says which tokens moved
+    by asking the placements what each descriptor names.
+    """
+    from tests.v1.kv_connector.unit.utils import (
+        expand_strided_descs,
+        resolve_desc_by_placement,
     )
-    # Per cache group, this side's and the peer's starting desc id.
-    stage.desc_starts = {
-        r: {
-            group: (
-                np.array(
-                    [100 * local for _, local, g in pairs if g == group],
-                    dtype=np.int32,
-                ),
-                np.array(
-                    [100 * remote for remote, _, g in pairs if g == group],
-                    dtype=np.int32,
-                ),
-            )
-            for group in dict.fromkeys(pair_groups(pairs))
-        }
-        for r in ranks
+
+    stage = remote_stage(worker, "P")
+    group_of_layer = worker.kv_cache_config.transfer_group_index_by_layer
+    # The peer may cut the same layers into other groups; its block lists are
+    # indexed its way.
+    peer_groups = worker.remote_group_ids["P"]
+    peer_group_of_layer = {
+        layer: peer_groups[group] for layer, group in group_of_layer.items()
     }
+    out = []
+    for descs, ids, placements, blocks, first, groups in (
+        (
+            stage.prepared.local_descs,
+            read["local_block_descs_ids"],
+            worker._component_placements,
+            local_ids,
+            first_block_by_group,
+            group_of_layer,
+        ),
+        (
+            stage.prepared.peer_descs[0],
+            read["remote_block_descs_ids"],
+            stage.peer_placements,
+            remote_ids,
+            None,
+            peer_group_of_layer,
+        ),
+    ):
+        rows = expand_strided_descs(descs)
+        covered: dict[int, set[int]] = {}
+        for desc_id in ids.tolist():
+            addr, length = int(rows[desc_id][0]), int(rows[desc_id][1])
+            found = resolve_desc_by_placement(
+                addr, length, placements, blocks, groups, first
+            )
+            assert found is not None, f"descriptor {desc_id} at {addr:#x} names nothing"
+            _group, token, positions = found
+            # Report under our own group numbering on both sides.
+            group = group_of_layer[
+                next(
+                    layer
+                    for (layer, _n), p in placements.items()
+                    if p.base_addr <= addr < p.base_addr + p.num_blocks * p.block_stride
+                )
+            ]
+            covered.setdefault(group, set()).update(range(token, token + positions))
+        out.append(covered)
+    return out
+
+
+def _mla_placements(layers, positions, *, blocks=100, base=0x10_000_000):
+    """A placement per layer: one MLA latent of `positions` per block."""
+    import torch
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.placement import (
+        ComponentPlacement,
+        SequenceAxes,
+    )
+    from vllm.v1.kv_cache_interface import ComponentMeta
+
+    content = 16  # head_size 8 of bfloat16
+    out = {}
+    for region, layer in enumerate(layers):
+        view = torch.empty((1, 1, positions, content), dtype=torch.int8, device="meta")
+        row = positions * content
+        out[layer, ""] = ComponentPlacement(
+            meta=ComponentMeta("", view),
+            sequence=SequenceAxes(((positions, content),)),
+            base_addr=base * (region + 1),
+            block_stride=row,
+            num_blocks=blocks,
+            device_id=0,
+            mem_type="VRAM",
+            row_base_addr=base * (region + 1),
+            row_bytes=row,
+            row_stride=row,
+        )
+    return out
+
+
+def _region_placements(worker, local_ratio, remote_ratio, region_groups=(0, 1)):
+    """Both sides' placements, one component per region.
+
+    `region_groups` is the transfer group each region belongs to, which the
+    cache config is made to agree with: the fixture's regions are layers.
+    """
+    layers = [f"region{region}" for region in range(len(region_groups))]
+    worker.kv_cache_config.__dict__["transfer_group_index_by_layer"] = dict(
+        zip(layers, region_groups)
+    )
+    worker._component_placements = _mla_placements(
+        layers, worker.block_size * local_ratio
+    )
+    remote_stage(worker, "P").peer_placements = _mla_placements(
+        layers, worker.block_size * remote_ratio, base=0x20_000_000
+    )
+
+
+def _whole_block_descs(worker, ranks=(0,), peer_dcp_size=1) -> None:
+    """Lay out the stage's descriptors from the two sides' placements.
+
+    The real preparation, so the ids a request resolves to are the ones a
+    handshake would give it.
+    """
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.prepare import (
+        prepare_exchange,
+    )
+
+    stage = remote_stage(worker, "P")
+    peer = stage.peer_placements
+    stage.prepared = prepare_exchange(
+        local_placements=worker._component_placements,
+        peer_placements=peer,
+        matched=list(worker._component_placements),
+        group_of_layer=worker.kv_cache_config.transfer_group_index_by_layer,
+        local_tensor_parallel_size=1,
+        local_tensor_parallel_rank=0,
+        peer_tensor_parallel_size=max(1, len(ranks) // peer_dcp_size),
+        device_id=0,
+        receiving=True,
+        peer_decode_context_parallel_size=peer_dcp_size,
+        local_decode_context_parallel_rank=worker.dcp_rank,
+        local_decode_context_parallel_size=worker.dcp_size,
+    )
     stage.xfer_side_handles = stage.xfer_side_handles or {r: 1000 + r for r in ranks}
-    stage.region_num_blocks = stage.region_num_blocks or [100] * len(pair_locals(pairs))
+    stage.region_num_blocks = stage.region_num_blocks or [100] * len(
+        pair_locals(stage.pairs)
+    )
 
 
 @pytest.fixture
@@ -126,6 +233,7 @@ def region_pull_worker():
         ],
     )
     worker._group_spec_types = (MLAAttentionSpec, MLAAttentionSpec)
+    worker._group_dcp_sharded = (True, True)
     worker._dcp_replicated_groups = set()
     worker.region_group_ids = [0, 1]
     stage = remote_stage(worker, "P")
@@ -144,6 +252,8 @@ def region_pull_worker():
         remote_physical_blocks_per_logical=2,
     )
     worker.source_ranks = {"P": [(0,), (0,)]}
+    worker.kv_cache_config.transfer_group_index_by_layer  # noqa: B018
+    _region_placements(worker, 1, 2)
     worker._mixed_mem_types = True
     stage.local_descs = _LocalDescs(1, {}, dram_handle=2)
     worker.dst_num_blocks = {"P": 100, "D": 100}
@@ -175,6 +285,8 @@ def test_region_pull_ignores_allocation_padding(
     worker._physical_blocks_per_logical_kv_block = local_ratio
     worker._physical_blocks_per_group = [local_ratio] * 2
     worker._remote_physical_blocks_per_group = {"P": [remote_ratio]}
+    _region_placements(worker, local_ratio, remote_ratio)
+    _whole_block_descs(worker)
     worker.transfer_topo.get_engine_info.return_value = SimpleNamespace(
         remote_tp_size=4,
         remote_dcp_size=1,
@@ -192,7 +304,8 @@ def test_region_pull_ignores_allocation_padding(
     metadata.add_new_req_to_recv(
         request_id="request",
         local_block_ids=local,
-        local_num_computed_blocks=(0, cached, 0),
+        # Indexed by transfer group, like every other per-group list.
+        local_num_computed_blocks=(cached, 0),
         awaiting_kvs=True,
         kv_transfer_params={
             "remote_engine_id": "P",
@@ -204,43 +317,26 @@ def test_region_pull_ignores_allocation_padding(
         },
     )
     meta = metadata.reqs_to_recv["request"]
-    meta.local_physical_block_ids = worker._logical_to_kernel_block_ids(
-        local, [local_ratio] * 2
-    )
     worker._read_blocks_for_req("request", meta)
     read = worker._read_blocks_mixed.call_args.kwargs
-    source_start = 10 * remote_ratio
-    # Equal layouts move whole allocated kernel blocks, padding included.
-    # Otherwise `_pair_blocks` clips the transferred range at the last token.
-    valid_pages = cdiv(num_tokens, 64)
-    local_group0_end = (
-        30 * local_ratio + valid_pages
-        if local_ratio != remote_ratio
-        else (30 + local_count) * local_ratio
+    remote = [list(range(10, 10 + remote_count))]
+    local_covered, remote_covered = _positions_read(
+        worker, read, local, remote, {0: cached}
     )
-    local_group1_end = (
-        100 + 40 * local_ratio + valid_pages
-        if local_ratio != remote_ratio
-        else 100 + (40 + local_count) * local_ratio
-    )
-    remote_group0_end = (
-        source_start + valid_pages
-        if local_ratio != remote_ratio
-        else source_start + remote_count * remote_ratio
-    )
-    remote_group1_end = (
-        100 + source_start + valid_pages
-        if local_ratio != remote_ratio
-        else 100 + source_start + remote_count * remote_ratio
-    )
-    assert read["remote_block_descs_ids"].tolist() == (
-        list(range(source_start + cached * local_ratio, remote_group0_end))
-        + list(range(100 + source_start, remote_group1_end))
-    )
-    assert read["local_block_descs_ids"].tolist() == (
-        list(range((30 + cached) * local_ratio, local_group0_end))
-        + list(range(100 + 40 * local_ratio, local_group1_end))
-    )
+    # Both sides name the same tokens, whatever capacity either allocated.
+    assert local_covered == remote_covered
+    host_start = cached * 64 * local_ratio
+    # Every token of the request moves, and nothing before the prefix hit.
+    assert set(range(host_start, num_tokens)) <= local_covered[0]
+    assert min(local_covered[0]) == host_start
+    # The indexer kept no prefix, so it reads from the start.
+    assert set(range(num_tokens)) <= local_covered[1]
+    assert min(local_covered[1]) == 0
+    # Only the last block's padding may come along, never a whole block of it.
+    block = 64 * max(local_ratio, remote_ratio)
+    for covered, start in ((local_covered[0], host_start), (local_covered[1], 0)):
+        assert max(covered) < num_tokens + block
+        assert len(covered) == max(covered) + 1 - start
 
 
 @pytest.mark.cpu_test
@@ -270,7 +366,8 @@ def test_dcp_region_pull(region_pull_worker, num_pages, region_groups):
     ranks = tuple(range(8))
     worker.source_ranks["P"] = [ranks, ranks]
     remote_stage(worker, "P").xfer_side_handles = {r: 1000 + r for r in ranks}
-    _whole_block_descs(worker, ranks)
+    _region_placements(worker, 1, 1, region_groups)
+    _whole_block_descs(worker, ranks, peer_dcp_size=8)
     worker._remote_agents = {"P": {(0, r): f"P-rank{r}" for r in ranks}}
     # Two regions with different prefix hits, plus one padding page each.
     local = (
@@ -280,9 +377,8 @@ def test_dcp_region_pull(region_pull_worker, num_pages, region_groups):
     )
     meta = ReqMeta(
         local,
-        local,
         tp_size=8,
-        local_num_computed_blocks=(0, 1, 2),
+        local_num_computed_blocks=(1, 2),
         remote=RemoteMeta(
             [[10, 11, 12]],
             "localhost",
@@ -298,24 +394,28 @@ def test_dcp_region_pull(region_pull_worker, num_pages, region_groups):
         for call in worker._read_blocks_mixed.call_args_list
     }
     notified = {call.args[0] for call in worker.nixl_wrapper.send_notif.call_args_list}
+    remote_ids = [[10, 11, 12]]
     for rank in ranks:
-        expected = [
-            (region * 100 + 30 + group * 10 + page, region * 100 + 10 + page // 8)
-            # Descriptors are emitted by local cache group, then by region.
-            for region, group in sorted(enumerate(region_groups), key=lambda x: x[1])
-            # DCP pairing has no token end, so the allocated padding page is read.
-            for page in range(group + 1, num_pages + 1)
-            if page % 8 == rank
-        ]
-        if expected:
-            read = reads[rank]
-            assert (
-                list(zip(read["local_block_descs_ids"], read["remote_block_descs_ids"]))
-                == expected
-            )
-            assert f"P-rank{rank}" not in notified
-        else:
+        # Each group's pages past its prefix hit, striped over the producer's
+        # DCP ranks. Padding is read too: DCP pairing has no token end.
+        expected = {
+            group: {
+                position
+                for page in range(group + 1, num_pages + 1)
+                if page % 8 == rank
+                for position in range(page * 64, (page + 1) * 64)
+            }
+            for group in dict.fromkeys(region_groups)
+        }
+        expected = {group: p for group, p in expected.items() if p}
+        if not expected:
             assert rank not in reads and f"P-rank{rank}" in notified
+            continue
+        local_covered, _ = _positions_read(
+            worker, reads[rank], local, remote_ids, dict(enumerate((1, 2)))
+        )
+        assert local_covered == expected
+        assert f"P-rank{rank}" not in notified
 
 
 @pytest.mark.cpu_test
@@ -358,7 +458,8 @@ def test_dcp_pull_reads_replicated_draft_group_from_one_rank(
     )
 
     worker = region_pull_worker
-    worker.tp_rank = tp_rank
+    worker.tp_rank = worker.transfer_tp_rank = tp_rank
+    worker.transfer_tp_size = 4
     worker._group_spec_types = (MLAAttentionSpec, MLAAttentionSpec)
     worker._dcp_replicated_groups = {1}
     stage = remote_stage(worker, "P")
@@ -371,7 +472,8 @@ def test_dcp_pull_reads_replicated_draft_group_from_one_rank(
     ranks = tuple(range(4))
     worker.source_ranks["P"] = [ranks, ranks]
     remote_stage(worker, "P").xfer_side_handles = {r: 1000 + r for r in ranks}
-    _whole_block_descs(worker, ranks)
+    _region_placements(worker, 1, 1, (0, 1))
+    _whole_block_descs(worker, ranks, peer_dcp_size=4)
     worker._remote_agents = {"P": {(0, r): f"P-rank{r}" for r in ranks}}
     # 8 pages: target pages are interleaved over the 4 remote DCP ranks (2 remote
     # blocks each), the draft window keeps the last 3 pages on every rank.
@@ -379,31 +481,39 @@ def test_dcp_pull_reads_replicated_draft_group_from_one_rank(
     remote_draft = [22, 23] if short_remote_draft else [20, 21, 22, 23]
     meta = ReqMeta(
         local,
-        local,
         tp_size=4,
         local_num_computed_blocks=(0, 0),
+        # The draft group is a sliding window: the scheduler says which
+        # positions of it this step wants, and the producer's window may
+        # start earlier than ours.
+        step_range={1: range(0, 3 * 64)},
         remote=RemoteMeta([[10, 11], remote_draft], "localhost", 1, "P", "P-req"),
     )
     if short_remote_draft:
         # D cannot be missing draft pages that P never sent.
-        with pytest.raises(AssertionError, match="decode needs 3 blocks"):
+        with pytest.raises(RuntimeError, match="which the scheduler asked for"):
             worker._read_blocks_for_req("request", meta)
         return
     worker._read_blocks_for_req("request", meta)
     reads = {
-        call.kwargs["remote_xfer_side_handle"] - 1000: list(
-            zip(
-                call.kwargs["local_block_descs_ids"],
-                call.kwargs["remote_block_descs_ids"],
-            )
-        )
+        call.kwargs["remote_xfer_side_handle"] - 1000: call.kwargs
         for call in worker._read_blocks_mixed.call_args_list
     }
+    remote_ids = [[10, 11], remote_draft]
     for rank in ranks:
-        expected = [(30 + rank + 4 * i, 10 + i) for i in range(2)]
+        # The target group is striped: rank r holds every 4th page. The
+        # draft group is not, so one rank serves its whole window.
+        expected = {
+            0: {
+                position
+                for page in (rank, rank + 4)
+                for position in range(page * 64, (page + 1) * 64)
+            }
+        }
         if rank == tp_rank:
-            expected += [(100 + 45 + i, 100 + 21 + i) for i in range(3)]
-        assert reads[rank] == expected
+            expected[1] = set(range(3 * 64))
+        local_covered, _ = _positions_read(worker, reads[rank], local, remote_ids)
+        assert local_covered == expected
 
 
 @pytest.mark.cpu_test
@@ -428,8 +538,10 @@ def test_region_pull_completion_zeros_only_own_padding(region_pull_worker):
     worker._recving_metadata = {
         "request": ReqMeta(
             local_block_ids=[[1, 2], [0, 1]],
-            local_physical_block_ids=[[1, 2], [0, 1]],
             tp_size=1,
+            # What the pairing found no run for: the peer holds one block
+            # per group, so each group's second block stays unwritten.
+            unwritten_pages={0: {2}, 1: {1}},
             remote=RemoteMeta([[3]], "localhost", 1, "P", "request-P"),
         )
     }
@@ -492,7 +604,6 @@ def test_region_pull_completion_report_waits_for_post_processing(
     worker._recving_metadata = {
         "request": ReqMeta(
             local_block_ids=[[1, 2], [0, 1]],
-            local_physical_block_ids=[[1, 2], [0, 1]],
             tp_size=1,
             remote=RemoteMeta([[3]], "localhost", 1, "P", "request-P"),
         )
@@ -577,7 +688,8 @@ def test_update_state_after_alloc_tracks_cached_blocks_per_group():
     scheduler.is_bidirectional_kv_xfer_enabled = False
     scheduler._is_hma_required = False
     scheduler.kv_cache_config = MagicMock(
-        select_transfer_block_ids=lambda block_ids: block_ids
+        select_transfer_block_ids=lambda block_ids: block_ids,
+        transfer_group_ids=(0, 1),
     )
 
     def cached(block_id):
@@ -674,33 +786,37 @@ def test_pair_blocks_matches_global_dcp_positions(
     expected_local,
     expected_remote,
 ):
-    """With DCP, blocks pair by their position in the request, past the
-    blocks the local prefix cache holds."""
-    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.worker import (
-        NixlConnectorWorker,
+    """Two DCP ranks exchange only the blocks holding the same positions.
+
+    Each side's stripe is a `PositionMap`; one block is one position here,
+    so the pairing is over block lists directly.
+    """
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.transfer_ir import (
+        PositionMap,
+        pair_positions,
+        paired_slots,
     )
 
-    worker = object.__new__(NixlConnectorWorker)
-    worker.dcp_size, worker.dcp_rank = local_dcp_size, local_dcp_rank
-    worker._physical_blocks_per_group = [1]
-    worker._remote_physical_blocks_per_group = {"remote": [1]}
-    worker.transfer_topo = MagicMock()
-    worker.transfer_topo.block_size_ratio.return_value = 1
-    worker.transfer_topo.get_engine_info.return_value.remote_dcp_size = remote_dcp_size
-
-    actual_local, actual_remote, _ = worker._pair_blocks(
-        "remote",
-        remote_rank,
-        0,
-        local_ids,
-        0,
-        remote_ids,
-        num_computed_blocks=local_num_computed_blocks,
+    local = PositionMap.for_slots(
+        units=1,
+        dcp_sharded=local_dcp_size > 1,
+        count=len(local_ids),
+        first_block=local_num_computed_blocks,
+        dcp_size=local_dcp_size,
+        dcp_rank=local_dcp_rank,
     )
+    remote = PositionMap.for_slots(
+        units=1,
+        dcp_sharded=remote_dcp_size > 1,
+        count=len(remote_ids),
+        dcp_size=remote_dcp_size,
+        dcp_rank=remote_rank % remote_dcp_size,
+    )
+    span = range(max(local.start, remote.start), min(local.stop, remote.stop))
+    local_slots, remote_slots = paired_slots(pair_positions(local, remote, span))
 
-    assert actual_local == expected_local
-    assert actual_remote == expected_remote
-    assert len(actual_local) == len(actual_remote)
+    assert [local_ids[i] for i in local_slots] == expected_local
+    assert [remote_ids[i] for i in remote_slots] == expected_remote
 
 
 @pytest.mark.cpu_test
@@ -748,8 +864,7 @@ def test_sync_device_after_direct_recv_gates(
 @pytest.mark.cpu_test
 @pytest.mark.parametrize(
     "group_spec_types,remote_physical_per_logical,"
-    "local_physical_per_logical,tp_ratio,remote_block_ids,"
-    "expected_remote_block_ids",
+    "local_physical_per_logical,tp_ratio,remote_block_ids",
     [
         pytest.param(
             ("AttentionSpec", "AttentionSpec"),
@@ -757,7 +872,6 @@ def test_sync_device_after_direct_recv_gates(
             2,
             1,
             ([0, 1, 2], [3, 4]),
-            [[0, 1, 2, 3, 4, 5], [6, 7, 8, 9]],
             id="dense_fa_swa",
         ),
         # Nemotron-3-Nano-30B-A3B 4p1d (P_TP=4, D_TP=1):
@@ -770,24 +884,23 @@ def test_sync_device_after_direct_recv_gates(
             66,
             -4,
             ([5, 6], [2]),
-            [list(range(170, 238)), [2]],
             id="mamba_fa_ssm",
         ),
     ],
 )
-def test_read_blocks_for_req_expands_remote_ids(
+def test_read_blocks_for_req_keeps_remote_ids_logical(
     group_spec_types,
     remote_physical_per_logical,
     local_physical_per_logical,
     tp_ratio,
     remote_block_ids,
-    expected_remote_block_ids,
 ):
-    """_read_blocks_for_req must expand remote logical block IDs to kernel
-    block IDs when kernel block size != logical block size.
+    """A request's block lists stay logical, whatever either side's paging.
 
-    The hot path always calls _logical_to_kernel_block_ids with
-    remote_info.remote_physical_blocks_per_logical (model-agnostic).
+    They used to be expanded here into one id per kernel block, so that a
+    peer paging its blocks differently produced a different request. How a
+    block is paged is now part of a component's placement, which the
+    descriptors are laid out from, and no part of the request at all.
     """
     from unittest.mock import MagicMock
 
@@ -877,277 +990,128 @@ def test_read_blocks_for_req_expands_remote_ids(
     worker._read_blocks_for_req("test-req", meta)
 
     assert meta.remote is not None
-    assert meta.remote.block_ids == expected_remote_block_ids, (
-        f"Expected {expected_remote_block_ids}, got {meta.remote.block_ids}"
+    assert meta.remote.block_ids == remote_block_ids
+
+
+def _paired_block_ids(
+    local_ids, remote_ids, *, local_positions, peer_positions, first_block=0
+):
+    """Which of each side's blocks pair, given what a block holds on each.
+
+    One entry per pair, so a block spanning two of the other side's appears
+    twice -- that is one descriptor each.
+
+    The whole of block pairing, for any two engines: two position maps and
+    their intersection. A prefix hit is `first_block`; a differing block
+    size is `positions`; a state is `positions == 1`.
+    """
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.transfer_ir import (
+        PositionMap,
+        pair_positions,
+        paired_slots,
     )
+
+    local = PositionMap(
+        origin=first_block * local_positions,
+        stride=1,
+        units=local_positions,
+        count=len(local_ids),
+    )
+    remote = PositionMap(
+        origin=0, stride=1, units=peer_positions, count=len(remote_ids)
+    )
+    span = range(max(local.start, remote.start), min(local.stop, remote.stop))
+    local_slots, remote_slots = paired_slots(pair_positions(local, remote, span))
+    return [local_ids[i] for i in local_slots], [remote_ids[i] for i in remote_slots]
 
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize(
-    "local_physical_per_logical,remote_physical_per_logical,"
-    "local_block_ids,remote_block_ids,"
-    "expected_local,expected_remote",
+    "local_positions,peer_positions,local_ids,remote_ids,expected",
     [
-        # 10 kernel blocks of data, local has more logical blocks.
-        # remote physical_per_logical=10 → 1 logical → 10 kernel blocks
-        # local  physical_per_logical=6  → 2 logical → 12 kernel blocks
-        # Trim local from 12 to 10.
-        pytest.param(
-            6,
-            10,
-            [list(range(12)), [42]],
-            [list(range(10)), [42]],
-            [list(range(10)), [42]],
-            [list(range(10)), [42]],
-            id="align_local6_remote10",
-        ),
-        # 10 kernel blocks of data, remote has more logical blocks.
-        # remote physical_per_logical=6  → 2 logical → 12 kernel blocks
-        # local  physical_per_logical=10 → 1 logical → 10 kernel blocks
-        # Trim remote from 12 to 10.
-        pytest.param(
-            10,
-            6,
-            [list(range(10)), [42]],
-            [list(range(12)), [42]],
-            [list(range(10)), [42]],
-            [list(range(10)), [42]],
-            id="align_local10_remote6",
-        ),
+        # Our blocks hold 6 positions, the peer's 10. Both sides' first
+        # block holds position 0, so the pairing walks positions, not an
+        # index: our two blocks both take from the peer's one.
+        pytest.param(6, 10, [0, 1], [0], ([0, 1], [0, 0]), id="ours_finer"),
+        # The same the other way round.
+        pytest.param(10, 6, [0], [0, 1], ([0, 0], [0, 1]), id="theirs_finer"),
+        # One state per block: the peer holds the same single state.
+        pytest.param(1, 1, [42], [42], ([42], [42]), id="one_state"),
     ],
 )
-def test_apply_prefix_caching_mamba_hybrid(
-    local_physical_per_logical,
-    remote_physical_per_logical,
-    local_block_ids,
-    remote_block_ids,
-    expected_local,
-    expected_remote,
+def test_blocks_pair_by_position_not_by_index(
+    local_positions, peer_positions, local_ids, remote_ids, expected
 ):
-    """_apply_prefix_caching front-trims FA groups to
-    min(local, remote) for Mamba hybrid models with heterogeneous TP.
-    """
-    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.worker import (
-        NixlConnectorWorker,
-    )
-    from vllm.v1.kv_cache_interface import MambaSpec
-
-    worker = object.__new__(NixlConnectorWorker)
-    worker._has_mamba = True
-    worker._physical_blocks_per_logical_kv_block = local_physical_per_logical
-    worker._group_spec_types = (AttentionSpec, MambaSpec)
-    worker.kv_cache_config = make_kv_cache_config(block_size=16, mamba_enabled=True)
-
-    aligned_local, aligned_remote = worker._apply_prefix_caching(
-        local_block_ids,
-        remote_block_ids,
-        local_physical_per_logical,
-        remote_physical_per_logical,
-    )
-
-    assert aligned_local == expected_local, (
-        f"Expected local {expected_local}, got {aligned_local}"
-    )
-    assert aligned_remote == expected_remote, (
-        f"Expected remote {expected_remote}, got {aligned_remote}"
-    )
-
-
-@pytest.mark.cpu_test
-@pytest.mark.parametrize(
-    "local_physical_per_logical,remote_physical_per_logical,"
-    "local_block_ids,remote_block_ids,"
-    "expected_local,expected_remote",
-    [
-        # SSM prefix caching: remote has 3 placeholder + 1 real block,
-        # local has only the 1 real block. FA blocks are equal (no trim).
-        pytest.param(
-            10,
-            10,
-            [list(range(10)), [42]],
-            [list(range(10)), [40, 41, 42, 43]],
-            [list(range(10)), [42]],
-            [list(range(10)), [43]],
-            id="ssm_prefix_trim_only",
-        ),
-        # FA partial prefix cache hit with homogeneous TP: local has 4 FA
-        # blocks (prefix cached), remote has full 10. SSM equal (no trim).
-        pytest.param(
-            10,
-            10,
-            [list(range(6, 10)), [42]],
-            [list(range(10)), [42]],
-            [list(range(6, 10)), [42]],
-            [list(range(6, 10)), [42]],
-            id="fa_prefix_hit_homo_tp",
-        ),
-        # Both: FA partial prefix hit + SSM placeholder trim.
-        # local FA=[6..9] (4 blocks, prefix cached), remote FA=[0..9]
-        # local SSM=[99], remote SSM=[10, 20, 99] (2 placeholders + real)
-        pytest.param(
-            10,
-            10,
-            [[6, 7, 8, 9], [99]],
-            [list(range(10)), [10, 20, 99]],
-            [[6, 7, 8, 9], [99]],
-            [[6, 7, 8, 9], [99]],
-            id="fa_prefix_hit_and_ssm_trim",
-        ),
-    ],
-)
-def test_apply_prefix_caching_ssm_prefix_cache_hit(
-    local_physical_per_logical,
-    remote_physical_per_logical,
-    local_block_ids,
-    remote_block_ids,
-    expected_local,
-    expected_remote,
-):
-    """_apply_prefix_caching end-trims SSM remote blocks to match the single
-    local block (placeholders dropped) and end-trims FA remote blocks on
-    partial prefix cache hits when physical_per_logical matches.
-    """
-    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.worker import (
-        NixlConnectorWorker,
-    )
-    from vllm.v1.kv_cache_interface import MambaSpec
-
-    worker = object.__new__(NixlConnectorWorker)
-    worker._has_mamba = True
-    worker._physical_blocks_per_logical_kv_block = local_physical_per_logical
-    worker._group_spec_types = (AttentionSpec, MambaSpec)
-    worker.kv_cache_config = make_kv_cache_config(block_size=16, mamba_enabled=True)
-
-    aligned_local, aligned_remote = worker._apply_prefix_caching(
-        local_block_ids,
-        remote_block_ids,
-        local_physical_per_logical,
-        remote_physical_per_logical,
-    )
-
-    assert aligned_local == expected_local, (
-        f"Expected local {expected_local}, got {aligned_local}"
-    )
-    assert aligned_remote == expected_remote, (
-        f"Expected remote {expected_remote}, got {aligned_remote}"
-    )
-
-
-@pytest.mark.cpu_test
-def test_apply_prefix_caching_ssm_unpairable_slots_rejected():
-    """Local SSM slots can only exceed the remote ones by the position D
-    recomputes itself. A larger excess means the lists aren't
-    position-aligned: fail loudly rather than transfer into wrong slots."""
-    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.worker import (
-        NixlConnectorWorker,
-    )
-    from vllm.v1.kv_cache_interface import MambaSpec
-
-    worker = object.__new__(NixlConnectorWorker)
-    worker._has_mamba = True
-    worker._physical_blocks_per_logical_kv_block = 10
-    worker._group_spec_types = (AttentionSpec, MambaSpec)
-    worker.kv_cache_config = make_kv_cache_config(block_size=16, mamba_enabled=True)
-
-    with pytest.raises(AssertionError, match="unpairable SSM state slots"):
-        worker._apply_prefix_caching(
-            [list(range(10)), [4, 5, 6, 7]], [list(range(10)), [8, 9]], 10, 10
-        )
-
-
-@pytest.mark.cpu_test
-@pytest.mark.parametrize(
-    "local_physical_per_logical,remote_physical_per_logical,"
-    "remote_fa_blocks,local_fa_blocks,ssm_blocks,"
-    "correct_remote_fa,correct_local_fa",
-    [
-        # 10 kernel blocks of data (640 tokens).
-        # remote physical_per_logical=10 → 1 logical → 10 kernel [0..9]
-        # local  physical_per_logical=6  → 2 logical → 12 kernel [0..11]
-        # 1st local logical block cached → suffix [6..11]
-        # Correct: transfer only uncached suffix tokens (384-639)
-        #   = remote [6,7,8,9] → local [6,7,8,9].
-        # Actual (front-trim): remote[:6]=[0..5] → local [6..11]. Wrong.
-        pytest.param(
-            6,
-            10,
-            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
-            [6, 7, 8, 9, 10, 11],
-            [42],
-            [6, 7, 8, 9],
-            [6, 7, 8, 9],
-            id="local6_remote10_fail",
-        ),
-        # 15 kernel blocks of data (960 tokens).
-        # remote physical_per_logical=6  → 3 logical → 18 kernel [0..17]
-        # local  physical_per_logical=10 → 2 logical → 20 kernel [0..19]
-        # 1st local logical block cached → suffix [10..19]
-        # Correct: transfer only uncached suffix tokens (640-959)
-        #   = remote [10,11,12,13,14] → local [10,11,12,13,14].
-        # Actual (front-trim): remote[:10]=[0..9] → local [10..19]. Wrong.
-        pytest.param(
-            10,
-            6,
-            list(range(18)),
-            list(range(10, 20)),
-            [42],
-            [10, 11, 12, 13, 14],
-            [10, 11, 12, 13, 14],
-            id="local10_remote6_fail",
-        ),
-    ],
-)
-def test_mismatched_physical_per_logical_fails_with_prefix_caching(
-    local_physical_per_logical,
-    remote_physical_per_logical,
-    remote_fa_blocks,
-    local_fa_blocks,
-    ssm_blocks,
-    correct_remote_fa,
-    correct_local_fa,
-):
-    """Demonstrate that _apply_prefix_caching front-trims ([:N])
-    in the Mamba hybrid path, which fails when prefix caching produces
-    suffix-only local blocks.
-
-    Prefix caching operates at logical block granularity. When a logical
-    block is cached locally, the decode side only allocates kernel blocks
-    for the uncached suffix. The front-trim pairs remote prefix blocks
-    with local suffix slots — a silent data corruption.
-    """
-    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.worker import (
-        NixlConnectorWorker,
-    )
-
-    worker = object.__new__(NixlConnectorWorker)
-    worker._physical_blocks_per_logical_kv_block = local_physical_per_logical
-    worker.kv_cache_config = make_kv_cache_config(
-        block_size=16,
-        mamba_enabled=True,
-    )
-    worker._has_mamba = True
-    worker._group_spec_types = tuple(
-        type(uniform_spec(g)) for g in worker.kv_cache_config.kv_cache_groups
-    )
-
-    local_block_ids = (local_fa_blocks, ssm_blocks)
-    remote_block_ids = (remote_fa_blocks, ssm_blocks)
-
-    aligned_local, aligned_remote = worker._apply_prefix_caching(
-        local_block_ids,
-        remote_block_ids,
-        local_physical_per_logical,
-        remote_physical_per_logical,
-    )
-
+    """Two engines paging a request differently still pair by position."""
     assert (
-        aligned_remote[0] != correct_remote_fa or aligned_local[0] != correct_local_fa
-    ), (
-        f"Prefix caching with mismatched physical_per_logical should not "
-        f"produce correct transfer ids: "
-        f"remote={aligned_remote[0]}, local={aligned_local[0]}, "
-        f"correct_remote={correct_remote_fa}, correct_local={correct_local_fa}"
+        _paired_block_ids(
+            local_ids,
+            remote_ids,
+            local_positions=local_positions,
+            peer_positions=peer_positions,
+        )
+        == expected
     )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "local_positions,peer_positions,first_block,local_ids,remote_ids,expected",
+    [
+        # Homogeneous paging, four of ten blocks still needed: the peer's
+        # matching four are the ones read.
+        pytest.param(
+            10,
+            10,
+            6,
+            [6, 7, 8, 9],
+            list(range(10)),
+            ([6, 7, 8, 9], [6, 7, 8, 9]),
+            id="homogeneous",
+        ),
+        # Our blocks hold 6 positions and the peer's 10, with our first
+        # logical block cached. The suffix is what moves: positions 6..12
+        # of ours are the peer's blocks 0 and 1.
+        #
+        # Pairing block *lists* instead trimmed the peer's list to ours and
+        # zipped, handing its prefix blocks to our suffix slots -- a silent
+        # corruption this pairing cannot express.
+        pytest.param(
+            6, 10, 1, [1], list(range(2)), ([1, 1], [0, 1]), id="ours_finer_after_hit"
+        ),
+        # And the other way round.
+        pytest.param(
+            10, 6, 1, [1], list(range(3)), ([1, 1], [1, 2]), id="theirs_finer_after_hit"
+        ),
+    ],
+)
+def test_a_prefix_hit_moves_the_suffix(
+    local_positions, peer_positions, first_block, local_ids, remote_ids, expected
+):
+    """A locally cached prefix shifts where our list starts, nothing else."""
+    assert (
+        _paired_block_ids(
+            local_ids,
+            remote_ids,
+            local_positions=local_positions,
+            peer_positions=peer_positions,
+            first_block=first_block,
+        )
+        == expected
+    )
+
+
+@pytest.mark.cpu_test
+def test_peer_slots_we_hold_no_position_for_are_not_paired():
+    """A peer may hold slots we have no position for; they do not move.
+
+    A recurrent cache's list carries placeholder slots the producer never
+    wrote. They sit past the positions we hold, so the intersection leaves
+    them out rather than writing them into one of our states.
+    """
+    assert _paired_block_ids(
+        [99], [10, 20, 99], local_positions=1, peer_positions=1
+    ) == ([99], [10])
 
 
 @pytest.mark.parametrize("model_name, sw_size", [("google/gemma-3-1b-it", 512)])
@@ -1294,69 +1258,6 @@ def _bind_worker_method(worker, name):
 
     method = getattr(NixlConnectorWorker, name)
     setattr(worker, name, method.__get__(worker, NixlConnectorWorker))
-
-
-@pytest.mark.cpu_test
-@pytest.mark.parametrize(
-    ("kv_cache_layout", "enable_permute_local_kv"),
-    [("LBHNC", False), ("LBNHC", False), ("LBNHC", True)],
-)
-def test_post_process_zeroes_untransferred_tail(
-    kv_cache_layout, enable_permute_local_kv
-):
-    """Received remote sub-blocks are regrouped per head and the untransferred
-    sub-blocks of the last local block are zeroed on receive, once per block
-    although two attention groups alias the tensor."""
-    from unittest.mock import MagicMock
-
-    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.worker import (
-        NixlConnectorWorker,
-    )
-
-    ratio = 4
-    block_tokens = 8  # 2 tokens per remote sub-block
-    num_kv_heads = 2  # fewer than ratio
-
-    worker = MagicMock(spec=NixlConnectorWorker)
-    worker.transfer_topo = MagicMock()
-    worker.device_type = "cpu"
-    worker.enable_permute_local_kv = enable_permute_local_kv
-    worker.kv_cache_layout = kv_cache_layout
-    # Attention caches are [B, H, N, C]; distinct values per head and token.
-    expected = torch.arange(6 * num_kv_heads * block_tokens * 4).view(
-        6, num_kv_heads, block_tokens, 4
-    )
-    # Blocks [2, 3] as received: `ratio` head-major remote sub-blocks each.
-    received = (
-        expected[2:4]
-        .unflatten(2, (ratio, -1))
-        .transpose(1, 2)
-        .reshape(2, num_kv_heads, block_tokens, 4)
-    )
-    if kv_cache_layout == "LBNHC":
-        attn_cache = expected.transpose(1, 2).contiguous().transpose(1, 2)
-        if enable_permute_local_kv:
-            # The remote is LBHNC: its bytes land in token-major memory.
-            attn_cache.transpose(1, 2)[2:4] = received.view(2, block_tokens, -1, 4)
-        # Otherwise token-major blocks receive the sub-blocks in token order.
-    else:
-        attn_cache = expected.clone()
-        attn_cache[2:4] = received
-    worker.device_kv_caches = {"attn.0": attn_cache, "swa.0": attn_cache}
-    fa_group = MagicMock(layer_names=["attn.0"])
-    swa_group = MagicMock(layer_names=["swa.0"])
-    worker.kv_cache_config = MagicMock(transfer_groups=[fa_group, swa_group])
-    _bind_worker_method(worker, "post_process_device_kv_on_receive")
-
-    # Group 0 request in blocks [2, 3]; only 6 of 8 sub-blocks were received.
-    worker.post_process_device_kv_on_receive(ratio, [(0, [2, 3], 6)])
-
-    # Block 2 fully covered; block 3 covered for 2 sub-blocks (4 tokens).
-    assert torch.equal(attn_cache[2], expected[2])
-    assert torch.equal(attn_cache[3, :, :4], expected[3, :, :4])
-    assert torch.all(attn_cache[3, :, 4:] == 0)
-    # Untouched blocks keep their content.
-    assert torch.equal(attn_cache[4], expected[4])
 
 
 @pytest.mark.cpu_test
@@ -1694,8 +1595,9 @@ def test_exchange_clipped_blocks_ssm_single_state():
     slots, null placeholders and the previous step's state carry nothing.
     Attention groups pass through untouched."""
     sched = make_nixl_scheduler(has_mamba=True, is_hma_required=True)
-    sched.blocks_per_sw = [0, 0]
-    sched._ssm_spec_blocks = [None, 2]
+    # Group 0 keeps the whole request; group 1 keeps one state block
+    # behind two speculative scratch slots.
+    sched.transfer_windows = [None, (1, 2)]
 
     # Align-mode list: null placeholders, state block, 2 speculative slots.
     clipped = sched.get_exchange_clipped_blocks(([1, 2, 3], [0, 0, 7, 8, 9]))
@@ -1716,7 +1618,8 @@ def test_exchange_clipped_blocks_ssm_single_state():
         [1],
         [7, 8],
     )
-    sched.blocks_per_sw = [2, 0]
+    # A sliding window keeps its last two blocks, with no scratch tail.
+    sched.transfer_windows = [(2, 0), (1, 2)]
     assert sched.get_exchange_clipped_blocks(([1, 2, 3], [7, 8, 9])) == ([2, 3], [7])
 
     # Non-mamba models pass through unchanged.
@@ -1880,7 +1783,6 @@ def test_sync_recved_kv_copies_each_group_own_layers(group_block_ids):
 
     meta = ReqMeta(
         local_block_ids=group_block_ids,
-        local_physical_block_ids=group_block_ids,
         tp_size=1,
     )
     worker.sync_recved_kv_to_device("req", meta)
