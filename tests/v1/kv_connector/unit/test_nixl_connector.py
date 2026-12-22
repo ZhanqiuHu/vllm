@@ -66,7 +66,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
     _LocalDescs,
-    serialize_layer_meta_tensors,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     HeartbeatInfo,
@@ -760,6 +759,32 @@ def _block_run_descs(worker) -> tuple[np.ndarray, int]:
                 start = cur
     descs, _, _ = worker._byte_range_descs(ranges, regions, worker.device_id)
     return descs, len(ranges)
+
+
+def _peer_byte_ranges(worker, meta, *, remote_tp_size, peer_rank):
+    """Each region's `(local offset, peer offset, nbytes)` runs with a peer.
+
+    Recovered from the two sides' placements, which is where the geometry
+    now lives; the connector itself goes straight to descriptors.
+    """
+    from tests.v1.kv_connector.unit.utils import (
+        component_byte_ranges,
+        fake_local_component_placements,
+        fake_remote_component_placements,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.placement import (
+        deserialize_placements,
+    )
+
+    worker._component_placements = {}
+    fake_local_component_placements(worker)
+    fake_remote_component_placements(worker, meta, remote_tp_size)
+    return component_byte_ranges(
+        worker,
+        deserialize_placements(meta.component_placements),
+        peer_rank,
+        remote_tp_size,
+    )
 
 
 def _advertise_one_layer_per_region(worker, *metas: NixlAgentMetadata) -> None:
@@ -1466,9 +1491,8 @@ class TestNixlHandshake:
         _advertise_one_layer_per_region(worker, meta)
 
         # TP 2 rank 1 reads the second half of the TP 1 rank's heads.
-        regions = [(0, 0)]
-        assert worker._tp_byte_ranges(meta, regions, 1, 1, receiving=True) == [
-            {0: [(0, local_block_len, local_block_len)]}
+        assert _peer_byte_ranges(worker, meta, remote_tp_size=1, peer_rank=0) == [
+            [(0, local_block_len, local_block_len)]
         ]
 
     @patch(
@@ -1806,25 +1830,14 @@ class TestNixlHandshake:
                 attn_backend_name=worker.backend_name,
                 physical_blocks_per_group=[1],
             )
-            # A peer advertises its block geometry through its layer views. Give
-            # it twice the heads in the same bytes, as a P_TP=2 peer holding 16
-            # heads would: its per-rank shard (8 heads) is not ours (2 heads).
+            # A peer advertises its geometry through its placements. Give
+            # it twice the heads in the same bytes, as a P_TP=2 peer holding
+            # 16 heads would: its per-rank shard (8 heads) is not ours (2).
             worker._physical_blocks_per_group = [1]
             layer0 = worker._layer_specs["layer0"]
             assert isinstance(layer0, AttentionSpec)
-            remote_spec = dataclasses.replace(layer0, num_kv_heads=16)
-            layout = KVCacheLayout[bad_meta.kv_cache_layout].layer_view_order
-            remote_block = worker._transfer_block(
-                remote_spec, 0, worker.block_len_per_layer[0], layout
-            )
-            bad_meta.layer_meta_tensors = {
-                "layer0": serialize_layer_meta_tensors(
-                    remote_spec.slice_for_tp_transfer(remote_block)
-                )
-            }
-            _advertise_one_layer_per_region(worker, bad_meta)
-
-            with pytest.raises(NotImplementedError, match="do not shard this layer"):
+            worker._fake_remote_kv_heads = {bad_meta.engine_id: {"layer0": 16}}
+            with pytest.raises(ValueError, match="splits its own shards"):
                 worker.add_remote_agent(bad_meta, remote_tp_size=2)
 
     @pytest.mark.parametrize(
