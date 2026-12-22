@@ -475,7 +475,9 @@ class _DescLists:
         return len(self.lists) - 1
 
 
-def _prep(worker: NixlConnectorWorker, remote_tp_size: int) -> _DescLists:
+def _prep(
+    worker: NixlConnectorWorker, remote_tp_size: int, block_size: int = 4
+) -> _DescLists:
     """Prepare the worker's desc lists for every rank of the remote."""
     num_layers = len(worker.region_members)
     worker.engine_id, worker.tp_rank, worker.device_id = "local-engine", 0, 0
@@ -495,7 +497,7 @@ def _prep(worker: NixlConnectorWorker, remote_tp_size: int) -> _DescLists:
     stage = remote_stage(worker, _ENGINE)
     stage.region_num_blocks = [8] * num_layers
     stage.layers = [layer for names in worker.region_members for layer in names]
-    meta = _remote_meta(worker, remote_tp_size)
+    meta = _remote_meta(worker, remote_tp_size, block_size)
     worker.transfer_topo.register_remote_engine(
         _ENGINE,
         EngineTransferInfo(
@@ -619,22 +621,62 @@ def test_shards_one_remote_rank_holds_together_move_as_one_range():
 
 
 def test_smaller_remote_blocks_are_read_by_head():
-    """Each remote rank fills its heads of every smaller block of ours."""
+    """Each remote rank fills its heads of every smaller block of ours.
+
+    Our page holds 8 heads of 4 positions; a remote rank holds 4 of those
+    heads for 2 positions, so each of its blocks fills half of one head's
+    row in ours. One descriptor per (head, half), never a whole page.
+    """
     worker = _worker(0, 1, _GQA)
     assert _map(worker, 2, block_size_ratio=2) == (0, 1)
-    shard = worker.block_len_per_layer[0] // 4
-    assert [_peer_byte_ranges(worker, 2, rank, 2)[0] for rank in (0, 1)] == [
-        [(0, 0, shard)],
-        [(shard, 0, shard)],
+    block = worker.block_len_per_layer[0]
+    head = block // 8  # bytes of one head's 4 positions
+    run = head // 2  # what one remote block of 2 positions fills
+
+    local, remote_0, remote_1 = _prep(worker, 2, block_size=2).lists
+    # One local list serves both ranks: its heads, then theirs.
+    assert local == [
+        [0x1000 + (rank * 4 + h) * head + half * run, run, 0, block, 8]
+        for rank in (0, 1)
+        for half in (0, 1)
+        for h in range(4)
     ]
+    # A remote rank names its own 4 heads; which of our halves they fill is
+    # a block id, not another descriptor.
+    assert (
+        remote_0
+        == remote_1
+        == [
+            [0x10_000 + h * run, run, 0, 4 * run, 8]
+            for _half in (0, 1)
+            for h in range(4)
+        ]
+    )
 
 
 def test_smaller_remote_blocks_fill_a_rank_with_fewer_heads():
-    """A rank holding half the remote's heads reads them into whole
-    sub-blocks of its own, as on main."""
+    """A rank holding half the remote's heads reads them where it holds them.
+
+    We are rank 1 of 2, so our 4 heads are the remote's heads 4-7: every
+    descriptor pair starts half a page into its block.
+    """
     worker = _worker(1, 2, _GQA)
-    sub_block = worker.block_len_per_layer[0] // 2
-    assert _peer_byte_ranges(worker, 1, 0, 2) == [[(0, sub_block, sub_block)]]
+    assert _map(worker, 1, block_size_ratio=2) == (0,)
+    block = worker.block_len_per_layer[0]
+    head = block // 4
+    run = head // 2
+
+    local, remote = _prep(worker, 1, block_size=2).lists
+    assert local == [
+        [0x1000 + h * head + half * run, run, 0, block, 8]
+        for half in (0, 1)
+        for h in range(4)
+    ]
+    assert remote == [
+        [0x10_000 + (4 + h) * run, run, 0, block, 8]
+        for _half in (0, 1)
+        for h in range(4)
+    ]
 
 
 def test_padded_state_page_moves_without_its_padding():
