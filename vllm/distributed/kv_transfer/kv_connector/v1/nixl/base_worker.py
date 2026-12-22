@@ -1129,9 +1129,6 @@ class NixlBaseConnectorWorker:
         # The layers of each region, which pair regions with a peer's.
         self.region_members = []
         self._region_by_layer = {}
-        # Layer -> its `slice_for_tp_transfer` views, in bytes from its first
-        # block, and whether each of its blocks is contiguous.
-        self._layer_views: dict[str, tuple[dict[str, torch.Tensor], bool]] = {}
         # Per engine and cache group, the remote ranks its blocks move with.
         self.source_ranks: dict[EngineId, list[tuple[int, ...]]] = {}
         # Per engine and cache group, the remote cache group its blocks pair
@@ -1707,15 +1704,13 @@ class NixlBaseConnectorWorker:
                 mem_type = self.nixl_memory_type
                 self.device_id = max(cache.get_device(), 0)
             block = byte_view(cache)
-            self._layer_views[layer_name] = (
-                layer_spec.slice_for_tp_transfer(block),
-                contiguous,
-            )
             # Stage 1: where each of this layer's components lives. A block
             # of this group spans `physical_blocks` separately addressed
             # sub-arrays, which is one more sequence axis and nothing else;
             # no consumer of a placement knows why there are two.
-            for component_name, view in self._layer_views[layer_name][0].items():
+            for component_name, view in layer_spec.slice_for_tp_transfer(
+                block
+            ).items():
                 sequence = SequenceAxes(
                     (
                         ((physical_blocks, block_stride),) if physical_blocks > 1 else ()
@@ -1836,8 +1831,16 @@ class NixlBaseConnectorWorker:
                 for name in names
             },
             layer_meta_tensors={
-                name: serialize_layer_meta_tensors(views)
-                for name, (views, _) in self._layer_views.items()
+                layer: {
+                    name: (
+                        placement.meta.meta_tensor.storage_offset(),
+                        tuple(placement.meta.meta_tensor.shape),
+                        tuple(placement.meta.meta_tensor.stride()),
+                    )
+                    for (owner, name), placement in self._component_placements.items()
+                    if owner == layer
+                }
+                for layer in {k[0] for k in self._component_placements}
             },
             component_placements=serialize_placements(self._component_placements),
         )

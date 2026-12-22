@@ -634,7 +634,6 @@ def _register_overlaid_mla_worker(*, push_pp: bool = False, tail_bytes: int = 0)
     worker.pcp_size = 1
     worker.kv_buffer_device = "cuda"
     worker._layer_specs = {name: spec for name in caches}
-    worker._layer_views = {}
     worker.kv_cache_config = kv_cache_config
 
     with (
@@ -1123,8 +1122,12 @@ def test_padded_kernel_rows_transfer_only_their_kv(peer):
         page_size_padded=_PADDED_ROW_PAGE_FACTOR * 128,
     )
     worker, caches = _register_kernel_rows_worker(spec, KVCacheLayout.LBNHC, 64)
-    views, _ = worker._layer_views["layer.0"]
-    used = next(iter(views.values()))[0].numel()
+    # One component of the layer: its page is the KV extent of a block.
+    used = next(
+        placement.meta.meta_tensor.numel()
+        for (layer, _), placement in worker._component_placements.items()
+        if layer == "layer.0"
+    )
     # Host staging keeps blocks compact, so the block length is the KV extent.
     assert used == worker.block_len_per_layer[0] == worker.block_stride_per_layer[0]
     meta = msgspec.msgpack.decode(
@@ -1340,7 +1343,10 @@ def test_head_major_kernel_rows_larger_than_transfer_block_tile_densely():
     page = caches[0].stride(0) * caches[0].element_size()
     assert set(worker.block_len_per_layer) == {page}
     assert set(worker.block_stride_per_layer) == {page}
-    assert all(contiguous for _, contiguous in worker._layer_views.values())
+    assert all(
+        placement.meta.contiguous
+        for placement in worker._component_placements.values()
+    )
 
 
 def _make_remote_meta(

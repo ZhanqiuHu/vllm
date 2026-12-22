@@ -131,7 +131,6 @@ def _worker(
     worker._remote_block_splits = {}
     worker.kv_cache_layout = "LBHNC"
     worker.use_host_buffer = False
-    worker._layer_views = {}
     worker._test_layers = layers  # type: ignore[attr-defined]
     return worker
 
