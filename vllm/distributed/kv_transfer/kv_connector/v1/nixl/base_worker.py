@@ -274,6 +274,9 @@ class NixlBaseConnectorWorker:
     # Where every component's bytes are, rebuilt on each registration. The
     # empty default lets a worker be inspected before it has registered.
     _component_placements: Mapping[tuple[str, str], ComponentPlacement] = {}
+    # Likewise: a worker holds no caches until it registers them, and so has
+    # no page it could be asked to clear.
+    device_kv_caches: dict[str, torch.Tensor] = {}
     _group_dcp_sharded: tuple[bool, ...]
     block_len_per_layer: list[int]
     _physical_blocks_per_group: list[int]
@@ -362,8 +365,15 @@ class NixlBaseConnectorWorker:
             # rightly never prepared.
             if peer_tensor_parallel_rank not in exchanges_with[group]:
                 continue
+            # A request may name no blocks at all, or none for this group:
+            # an empty recv is awaited and reported like any other.
+            peer_group = peer_groups[group]
+            if group >= len(meta.local_block_ids) or peer_group >= len(
+                meta.remote.block_ids
+            ):
+                continue
             local_blocks = meta.local_block_ids[group]
-            peer_blocks = meta.remote.block_ids[peer_groups[group]]
+            peer_blocks = meta.remote.block_ids[peer_group]
             if not len(local_blocks) or not len(peer_blocks):
                 continue
             local_positions, local_run, peer_positions, peer_run = shape
