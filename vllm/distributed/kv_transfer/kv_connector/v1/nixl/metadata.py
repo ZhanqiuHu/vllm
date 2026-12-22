@@ -328,8 +328,6 @@ class ReqMeta:
     # and expects it in finished_recving; notify-only recvs must not be reported.
     awaiting_kvs: bool = False
     # Worker-only, per-group range of the remote-sized sub-blocks of each local
-    # group a pull covers. None derives it from the block counts.
-    covered_sub_blocks: list[range] | None = None
     # The positions of the request each cache group must receive, as the
     # scheduler computed them: what is needed, less what this rank already
     # holds. The worker consumes this; it does not reconstruct a span from

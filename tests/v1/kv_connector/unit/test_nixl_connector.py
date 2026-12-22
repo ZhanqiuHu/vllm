@@ -4820,7 +4820,7 @@ def test_failed_request_skips_kv_postprocessing(
     }
 
     # Use enable_permute_local_kv=True so that
-    # post_process_device_kv_on_receive would be called on the success path,
+    # The success path clears what the transfer left uncovered,
     # making the assertion meaningful (not trivially true).
     block_size = maybe_update_block_size(16)
     vllm_config = create_vllm_config(
@@ -4876,19 +4876,18 @@ def test_failed_request_skips_kv_postprocessing(
         time.sleep(0.1)
         connector.start_load_kv(dummy_ctx)
 
-    # Spy on sync_recved_kv_to_device and post_process_device_kv_on_receive
-    # to verify they are NOT called for the failed request.
+    # A failed request received nothing, so neither the device sync nor
+    # the clearing of what a transfer left uncovered may touch its blocks.
     with (
         patch.object(worker, "sync_recved_kv_to_device") as mock_sync,
-        patch.object(worker, "post_process_device_kv_on_receive") as mock_postprocess,
+        patch.object(worker, "_zero_stale_pages") as mock_postprocess,
     ):
         results = connector.get_transfer_results(finished_req_ids=set())
 
     assert request_id in results.finished_recving
     assert results.failed_recving == {request_id}
 
-    # Critical: KV sync and post-processing must NOT have been called
-    # since no valid KV data was received for the failed request.
+    # Critical: neither may have run, since no valid KV arrived.
     mock_sync.assert_not_called()
     mock_postprocess.assert_not_called()
 

@@ -450,57 +450,6 @@ def copy_kv_blocks(
         copy_fn(src_tensor, dst_tensor, src_indices, dst_indices)
 
 
-def kv_postprocess_blksize_on_receive(cache, indices, block_size_ratio):
-    """Transforms the layout of received KV cache blocks to the local block_size.
-    (Only works for local blocksize > remote blocksize)
-
-    Example:
-    local blocksize = 16 tokens, remote blocksize = 4 tokens
-    local block[0] = remote block[0, 1, 2, 3]
-    remote is |h0-b0|h1-b0|h2-b0|h3-b0|h0-b1|h1-b1|h2-b1|h3-b1|...
-    local is  |h0-b0..................|h1-b0..................|...
-    permute is to:
-    1. view => view remote as n_blocks * remote_shape(H,remoteN,D)
-    2. permute => (H, nblocks, remoteN, D)
-    3. flatten => (H, localN, D)
-
-    """
-    blocks_to_update = cache.index_select(0, indices)
-    n_kv_heads, block_size, head_size = blocks_to_update.shape[1:]
-    remote_block_size = block_size // block_size_ratio
-    n_blocks = block_size_ratio
-
-    permuted_blocks = (
-        blocks_to_update.reshape(-1, n_blocks, n_kv_heads, remote_block_size, head_size)
-        .permute(0, 2, 1, 3, 4)
-        .flatten(2, 3)
-    )
-    cache.index_copy_(0, indices, permuted_blocks)
-
-
-def kv_postprocess_blksize_and_layout_on_receive(cache, indices, block_size_ratio):
-    """Transforms the layout of received KV cache to the local block_size and LBHNC.
-    (Only works for local blocksize >= remote blocksize)
-
-    prefill is LBHNC, smaller block_size
-    decode(local) is LBNHC, larger block_size
-    """
-    blocks_to_update = cache.index_select(0, indices)
-
-    n_kv_heads, block_size, head_size = blocks_to_update.shape[1:]
-    remote_block_size = block_size // block_size_ratio
-    n_blocks = block_size_ratio
-
-    # View the received bytes in memory order as the remote head-major blocks.
-    permuted_blocks = (
-        blocks_to_update.transpose(1, 2)
-        .reshape(-1, n_blocks, n_kv_heads, remote_block_size, head_size)
-        .permute(0, 2, 1, 3, 4)
-        .flatten(2, 3)
-    )
-    cache.index_copy_(0, indices, permuted_blocks)
-
-
 def yield_req_data(
     scheduler_output,
 ) -> Iterator[tuple[str, tuple[list[int], ...] | None, bool]]:

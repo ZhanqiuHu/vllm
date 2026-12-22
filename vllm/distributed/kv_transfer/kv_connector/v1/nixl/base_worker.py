@@ -35,8 +35,6 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
     expand_block_ids,
     get_current_attn_backends,
     get_current_attn_backends_and_specs,
-    kv_postprocess_blksize_and_layout_on_receive,
-    kv_postprocess_blksize_on_receive,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     CopyBlocksOp,
@@ -110,7 +108,6 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.platforms import current_platform
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.network_utils import make_zmq_path
-from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
     FullAttentionManager,
@@ -2379,112 +2376,6 @@ class NixlBaseConnectorWorker:
                     "d2h",
                 )
 
-    def post_process_device_kv_on_receive(
-        self,
-        block_size_ratio: int,
-        block_ids_list: list[tuple[int, list[int], range]],
-        convert: bool = True,
-    ):
-        """Post process device kv cache after receiving from remote.
-
-        3 types of conversion supported (`convert`):
-            * kv_cache_postprocess_layout => convert from HND to NHD
-            * kv_cache_postprocess_blksize => convert from small block size
-              to large block size
-            * kv_cache_postprocess_blksize_and_layout => convert from small
-              block size to large block size and convert from HND to NHD
-
-        The transfer only covers `covered_sub_blocks` remote-sized
-        sub-blocks of each request's local attention blocks; the rest was
-        clipped when pairing local and remote blocks from the last token
-        (`_pair_blocks`). Those blocks were
-        excluded from the scheduler's alloc-time KV zeroing (which would race
-        the RDMA write), so everything outside the covered range is zeroed here.
-        Stale bytes would otherwise surface as garbage or NaNs once decode
-        grows into the untransferred tail.
-        """
-        if len(self.device_kv_caches) == 0:
-            return
-        assert block_size_ratio >= 1, "Only nP < nD supported currently."
-        assert self.transfer_topo is not None
-        if not convert:
-            logger.debug(
-                "Post-processing device kv cache on receive by zeroing "
-                "untransferred blocks."
-            )
-        elif self.enable_permute_local_kv and block_size_ratio > 1:
-            logger.debug(
-                "Post-processing device kv cache on receive by converting "
-                "block_size with %sx bigger and permuting layout from HND"
-                " to NHD.",
-                block_size_ratio,
-            )
-        elif self.enable_permute_local_kv:
-            logger.debug(
-                "Post-processing device kv cache on receive by permuting layout"
-                "from HND to NHD."
-            )
-        else:
-            logger.debug(
-                "Post-processing device kv cache on receive by converting "
-                "block_size with %sx bigger.",
-                block_size_ratio,
-            )
-
-        for group, block_ids, covered_sub_blocks in block_ids_list:
-            attn_caches = [
-                self.device_kv_caches[name]
-                for name in self.kv_cache_config.transfer_groups[group].layer_names
-            ]
-            # Older call sites pass a covered count; `_pair_blocks`
-            # records a range of remote-sized sub-blocks.
-            if isinstance(covered_sub_blocks, int):
-                covered_sub_blocks = range(covered_sub_blocks)
-            # Blocks the transfer didn't write: the token tail of the last
-            # partially covered block, then everything beyond it, and the token
-            # head of the first one, then everything before it.
-            covered_blocks, sub_blocks_in_last = divmod(
-                covered_sub_blocks.stop, block_size_ratio
-            )
-            first_stale = covered_blocks + (1 if sub_blocks_in_last else 0)
-            head_blocks, sub_blocks_in_head = divmod(
-                covered_sub_blocks.start, block_size_ratio
-            )
-            has_stale = head_blocks > 0 or first_stale < len(block_ids)
-            indices = None
-            if convert or has_stale:
-                indices = async_tensor_h2d(block_ids, attn_caches[0].device, torch.long)
-
-            if convert:
-                for cache in attn_caches:
-                    if self.enable_permute_local_kv:
-                        kv_postprocess_blksize_and_layout_on_receive(
-                            cache, indices, block_size_ratio
-                        )
-                    elif KVCacheLayout[self.kv_cache_layout].is_block_contiguous:
-                        # Token-major blocks get the sub-blocks in token order.
-                        kv_postprocess_blksize_on_receive(
-                            cache, indices, block_size_ratio
-                        )
-
-            if sub_blocks_in_last:
-                last_block_id = block_ids[covered_blocks]
-                for cache in attn_caches:
-                    # Attention caches are [B, H, N, C]: tokens on dim 2.
-                    sub_block_tokens = cache.shape[2] // block_size_ratio
-                    zero_from = sub_blocks_in_last * sub_block_tokens
-                    cache[last_block_id, :, zero_from:].zero_()
-            if sub_blocks_in_head:
-                for cache in attn_caches:
-                    sub_block_tokens = cache.shape[2] // block_size_ratio
-                    zero_to = sub_blocks_in_head * sub_block_tokens
-                    cache[block_ids[head_blocks], :, :zero_to].zero_()
-            if has_stale:
-                assert indices is not None
-                stale_ids = torch.cat((indices[:head_blocks], indices[first_stale:]))
-                for cache in attn_caches:
-                    cache.index_fill_(0, stale_ids, 0)
-
     def post_process_device_kv_on_receive_heterogeneous_attn(
         self, block_ids: list[int]
     ):
@@ -2579,7 +2470,6 @@ class NixlBaseConnectorWorker:
                 len(failed_recv_reqs),
             )
 
-        block_ids_for_blocksize_post_process = defaultdict(list)
         block_ids_for_heterogeneous_attn_post_process = list[list[int]]()
         direct_device_recving = set[str]()
         post_processed = set[str]()
@@ -2607,57 +2497,19 @@ class NixlBaseConnectorWorker:
             direct_device_recving.add(req_id)
             self._zero_stale_pages(meta)
 
-            # Post processing for heteroblocksize/layout, and for blocks the
-            # transfer clipped. _pair_blocks records the covered
-            # sub-block range per request in meta.covered_sub_blocks.
-            remote_info = self.transfer_topo.get_engine_info(meta.remote.engine_id)
-            block_size_ratio = self.transfer_topo.block_size_ratio(
-                remote_info.remote_block_size
-            )
-            hetero_ppl = (
-                remote_info.remote_physical_blocks_per_logical
-                != self._physical_blocks_per_logical_kv_block
-            )
-            if block_size_ratio > 1 or self.enable_permute_local_kv or hetero_ppl:
-                remote_group_ids = self.remote_group_ids[meta.remote.engine_id]
-                for g, local_group in enumerate(meta.local_block_ids):
-                    if not local_group or _is_ssm_spec(self._group_spec_types[g]):
-                        continue
-                    # Range of remote-sized sub-blocks the transfer covered;
-                    # everything outside it was clipped and must be zeroed.
-                    covered_sub_blocks = (
-                        meta.covered_sub_blocks[g]
-                        if meta.covered_sub_blocks is not None
-                        else range(
-                            min(
-                                len(local_group) * block_size_ratio,
-                                len(meta.remote.block_ids[remote_group_ids[g]]),
-                            )
-                        )
-                    )
-                    block_ids_for_blocksize_post_process[block_size_ratio].append(
-                        (g, local_group, covered_sub_blocks)
-                    )
-                    post_processed.add(req_id)
+            # Nothing to rearrange: a descriptor names the bytes of one
+            # position of one shard, so the transfer writes each position
+            # where this engine keeps it however the peer paged or laid out
+            # its own. Only what no run covered needs clearing, which
+            # `_zero_stale_pages` did above.
+            post_processed.add(req_id)
+
             # post processing for heterogeneous attention
             if self.enable_heterogeneous_attn_post_process:
                 block_ids_for_heterogeneous_attn_post_process.append(
                     meta.local_block_ids[0]
                 )
                 post_processed.add(req_id)
-        for (
-            block_size_ratio,
-            block_ids_list,
-        ) in block_ids_for_blocksize_post_process.items():
-            # MLA never needs the block-size/layout conversion, but its
-            # clipped blocks still need zeroing.
-            convert = not self.use_mla and (
-                block_size_ratio > 1 or self.enable_permute_local_kv
-            )
-            self.post_process_device_kv_on_receive(
-                block_size_ratio, block_ids_list, convert
-            )
-
         for block_ids in block_ids_for_heterogeneous_attn_post_process:
             self.post_process_device_kv_on_receive_heterogeneous_attn(block_ids)
 
