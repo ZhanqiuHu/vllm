@@ -213,10 +213,17 @@ def _map(
             peer_tensor_parallel_size=max(1, remote_tp_size // remote_dcp_size),
             receiving=worker._TRANSFER_MODE == "pull",
             peer_decode_context_parallel_size=remote_dcp_size,
-            local_decode_context_parallel_rank=worker.dcp_rank,
-            local_decode_context_parallel_size=worker.dcp_size,
+            local_decode_context_parallel_rank=getattr(worker, "dcp_rank", 0),
+            local_decode_context_parallel_size=getattr(worker, "dcp_size", 1),
         ):
             ranks.add(exchange.peer_tensor_parallel_rank)
+    # Only a rank we handshook with can be read from, so the shard plan is
+    # narrowed to those: it says which ranks hold our bytes, not which ones
+    # this worker talks to.
+    reachable = set(
+        worker.transfer_topo.handshake_target_ranks(remote_tp_size, remote_dcp_size)
+    )
+    ranks &= reachable
     worker.source_ranks[_ENGINE] = [
         tuple(sorted(ranks)) for _ in worker._group_spec_types
     ]
