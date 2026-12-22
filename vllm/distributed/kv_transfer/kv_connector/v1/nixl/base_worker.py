@@ -75,6 +75,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.transfer_ir import (
     PositionMap,
     pair_positions,
     split_runs,
+    unwritten_spans,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import (
     _NIXL_SUPPORTED_DEVICE,
@@ -365,6 +366,17 @@ class NixlBaseConnectorWorker:
             # rightly never prepared.
             if peer_tensor_parallel_rank not in exchanges_with[group]:
                 continue
+            if (
+                group in self._dcp_replicated_groups
+                and peer_info.remote_dcp_size > 1
+                and peer_tensor_parallel_rank
+                != self.transfer_tp_rank % peer_info.remote_tp_size
+            ):
+                # Every DCP rank of the peer holds this group whole. A
+                # receiver takes one copy -- the same rule replication
+                # follows on the tensor-parallel axis -- so each of our
+                # ranks reads the copy on the peer rank at its own place.
+                continue
             # A request may name no blocks at all, or none for this group:
             # an empty recv is awaited and reported like any other.
             peer_group = peer_groups[group]
@@ -424,9 +436,21 @@ class NixlBaseConnectorWorker:
             if stage.prepared is not None and group in stage.prepared.whole_groups:
                 # The block moves whole: one run per paired block.
                 local_run = peer_run = local_positions
-            for run in split_runs(
-                pair_positions(local_map, peer_map, span), local_run, peer_run
-            ):
+            paired = pair_positions(local_map, peer_map, span)
+            if meta.step_range is not None and group in meta.step_range:
+                # A span the scheduler asked for must arrive entire. Padding
+                # it never asked for may be left unwritten and zeroed; a
+                # position it did ask for cannot be, because nothing else
+                # will ever write it.
+                missing = unwritten_spans(local_map, meta.step_range[group], paired)
+                if missing:
+                    raise RuntimeError(
+                        f"cache group {group}: peer rank "
+                        f"{peer_tensor_parallel_rank} holds none of positions "
+                        f"{missing[0].start}..{missing[0].stop} of this request, "
+                        f"which the scheduler asked for"
+                    )
+            for run in split_runs(paired, local_run, peer_run):
                 runs.append(
                     (
                         group,

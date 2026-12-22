@@ -458,7 +458,8 @@ def test_dcp_pull_reads_replicated_draft_group_from_one_rank(
     )
 
     worker = region_pull_worker
-    worker.tp_rank = tp_rank
+    worker.tp_rank = worker.transfer_tp_rank = tp_rank
+    worker.transfer_tp_size = 4
     worker._group_spec_types = (MLAAttentionSpec, MLAAttentionSpec)
     worker._dcp_replicated_groups = {1}
     stage = remote_stage(worker, "P")
@@ -471,7 +472,8 @@ def test_dcp_pull_reads_replicated_draft_group_from_one_rank(
     ranks = tuple(range(4))
     worker.source_ranks["P"] = [ranks, ranks]
     remote_stage(worker, "P").xfer_side_handles = {r: 1000 + r for r in ranks}
-    _whole_block_descs(worker, ranks)
+    _region_placements(worker, 1, 1, (0, 1))
+    _whole_block_descs(worker, ranks, peer_dcp_size=4)
     worker._remote_agents = {"P": {(0, r): f"P-rank{r}" for r in ranks}}
     # 8 pages: target pages are interleaved over the 4 remote DCP ranks (2 remote
     # blocks each), the draft window keeps the last 3 pages on every rank.
@@ -481,28 +483,37 @@ def test_dcp_pull_reads_replicated_draft_group_from_one_rank(
         local,
         tp_size=4,
         local_num_computed_blocks=(0, 0),
+        # The draft group is a sliding window: the scheduler says which
+        # positions of it this step wants, and the producer's window may
+        # start earlier than ours.
+        step_range={1: range(0, 3 * 64)},
         remote=RemoteMeta([[10, 11], remote_draft], "localhost", 1, "P", "P-req"),
     )
     if short_remote_draft:
         # D cannot be missing draft pages that P never sent.
-        with pytest.raises(AssertionError, match="decode needs 3 blocks"):
+        with pytest.raises(RuntimeError, match="which the scheduler asked for"):
             worker._read_blocks_for_req("request", meta)
         return
     worker._read_blocks_for_req("request", meta)
     reads = {
-        call.kwargs["remote_xfer_side_handle"] - 1000: list(
-            zip(
-                call.kwargs["local_block_descs_ids"],
-                call.kwargs["remote_block_descs_ids"],
-            )
-        )
+        call.kwargs["remote_xfer_side_handle"] - 1000: call.kwargs
         for call in worker._read_blocks_mixed.call_args_list
     }
+    remote_ids = [[10, 11], remote_draft]
     for rank in ranks:
-        expected = [(30 + rank + 4 * i, 10 + i) for i in range(2)]
+        # The target group is striped: rank r holds every 4th page. The
+        # draft group is not, so one rank serves its whole window.
+        expected = {
+            0: {
+                position
+                for page in (rank, rank + 4)
+                for position in range(page * 64, (page + 1) * 64)
+            }
+        }
         if rank == tp_rank:
-            expected += [(100 + 45 + i, 100 + 21 + i) for i in range(3)]
-        assert reads[rank] == expected
+            expected[1] = set(range(3 * 64))
+        local_covered, _ = _positions_read(worker, reads[rank], local, remote_ids)
+        assert local_covered == expected
 
 
 @pytest.mark.cpu_test
