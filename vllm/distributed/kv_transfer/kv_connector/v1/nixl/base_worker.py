@@ -407,11 +407,12 @@ class NixlBaseConnectorWorker:
                 dcp_size=peer_info.remote_dcp_size,
                 dcp_rank=peer_tensor_parallel_rank % peer_info.remote_dcp_size,
             )
-            # Blocks allocated past the request's last token hold nothing
-            # to move. The producer says how far it got; for a cache whose
-            # position is a token, that bounds the span directly.
             stop = min(local_map.stop, peer_map.stop)
             start = max(local_map.start, peer_map.start)
+            # A block past the request's last token is still moved whole:
+            # descriptor shapes are fixed at handshake, so a run cannot be
+            # cut to the token count here. The padding lands in a block this
+            # request owns, and `unwritten_pages` clears what no run covered.
             if meta.step_range is not None and group in meta.step_range:
                 # Rule 4: the span is the scheduler's to state. The two
                 # position maps only bound where the bytes may come from;

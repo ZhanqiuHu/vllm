@@ -156,10 +156,14 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
                     local_block_ids = self.get_exchange_clipped_blocks(
                         unhashed_local_block_ids
                     )
-                    # Blocks covered by the local prefix cache, per KV cache group.
-                    # Each count fixes where that group's DCP slice starts, which the
-                    # worker needs to line up with the remote's slice.
-                    local_num_computed_blocks = blocks.get_num_hashed_blocks_per_group()
+                    # Blocks covered by the local prefix cache. Each count
+                    # fixes where that group's blocks start in the request,
+                    # and is indexed like every other per-group list the
+                    # worker reads: by transfer group, not cache group.
+                    local_num_computed_blocks = tuple(
+                        blocks.get_num_hashed_blocks_per_group()[group_id]
+                        for group_id in self.kv_cache_config.transfer_group_ids
+                    )
 
                     # Get unhashed blocks to pull from remote. Mind that a full prefix
                     # cache hit is indicated with an empty list.

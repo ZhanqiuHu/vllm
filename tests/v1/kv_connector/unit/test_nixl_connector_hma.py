@@ -10,7 +10,6 @@ from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
-import numpy as np
 import pytest
 import torch
 
@@ -51,41 +50,139 @@ from .utils import (
     make_nixl_push_scheduler,
     make_nixl_scheduler,
     maybe_update_block_size,
-    pair_groups,
     pair_locals,
     region_pairs_by_index,
     remote_stage,
 )
 
 
-def _whole_block_descs(worker, ranks=(0,)) -> None:
-    """Move every paired block whole with `ranks`, region `i`'s blocks at
-    desc ids `100 * i` onward on both sides."""
-    stage = remote_stage(worker, "P")
-    pairs = stage.pairs
-    block_len = worker.block_len_per_layer[0]
-    stage.byte_ranges = [{r: [(0, 0, block_len)] for r in ranks}] * len(
-        pair_locals(pairs)
+def _positions_read(worker, read, local_ids, remote_ids, first_block_by_group=None):
+    """The request positions a read covers, per side.
+
+    Descriptor ids number runs, not pages, so a test says which tokens moved
+    by asking the placements what each descriptor names.
+    """
+    from tests.v1.kv_connector.unit.utils import (
+        expand_strided_descs,
+        resolve_desc_by_placement,
     )
-    # Per cache group, this side's and the peer's starting desc id.
-    stage.desc_starts = {
-        r: {
-            group: (
-                np.array(
-                    [100 * local for _, local, g in pairs if g == group],
-                    dtype=np.int32,
-                ),
-                np.array(
-                    [100 * remote for remote, _, g in pairs if g == group],
-                    dtype=np.int32,
-                ),
-            )
-            for group in dict.fromkeys(pair_groups(pairs))
-        }
-        for r in ranks
+
+    stage = remote_stage(worker, "P")
+    group_of_layer = worker.kv_cache_config.transfer_group_index_by_layer
+    # The peer may cut the same layers into other groups; its block lists are
+    # indexed its way.
+    peer_groups = worker.remote_group_ids["P"]
+    peer_group_of_layer = {
+        layer: peer_groups[group] for layer, group in group_of_layer.items()
     }
+    out = []
+    for descs, ids, placements, blocks, first, groups in (
+        (
+            stage.prepared.local_descs,
+            read["local_block_descs_ids"],
+            worker._component_placements,
+            local_ids,
+            first_block_by_group,
+            group_of_layer,
+        ),
+        (
+            stage.prepared.peer_descs[0],
+            read["remote_block_descs_ids"],
+            stage.peer_placements,
+            remote_ids,
+            None,
+            peer_group_of_layer,
+        ),
+    ):
+        rows = expand_strided_descs(descs)
+        covered: dict[int, set[int]] = {}
+        for desc_id in ids.tolist():
+            addr, length = int(rows[desc_id][0]), int(rows[desc_id][1])
+            found = resolve_desc_by_placement(
+                addr, length, placements, blocks, groups, first
+            )
+            assert found is not None, f"descriptor {desc_id} at {addr:#x} names nothing"
+            _group, token, positions = found
+            # Report under our own group numbering on both sides.
+            group = group_of_layer[
+                next(
+                    layer
+                    for (layer, _n), p in placements.items()
+                    if p.base_addr <= addr < p.base_addr + p.num_blocks * p.block_stride
+                )
+            ]
+            covered.setdefault(group, set()).update(range(token, token + positions))
+        out.append(covered)
+    return out
+
+
+def _mla_placements(layers, positions, *, blocks=100, base=0x10_000_000):
+    """A placement per layer: one MLA latent of `positions` per block."""
+    import torch
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.placement import (
+        ComponentPlacement,
+        SequenceAxes,
+    )
+    from vllm.v1.kv_cache_interface import ComponentMeta
+
+    content = 16  # head_size 8 of bfloat16
+    out = {}
+    for region, layer in enumerate(layers):
+        view = torch.empty((1, 1, positions, content), dtype=torch.int8, device="meta")
+        row = positions * content
+        out[layer, ""] = ComponentPlacement(
+            meta=ComponentMeta("", view),
+            sequence=SequenceAxes(((positions, content),)),
+            base_addr=base * (region + 1),
+            block_stride=row,
+            num_blocks=blocks,
+            device_id=0,
+            mem_type="VRAM",
+            row_base_addr=base * (region + 1),
+            row_bytes=row,
+            row_stride=row,
+        )
+    return out
+
+
+def _region_placements(worker, local_ratio, remote_ratio, layers=("host", "indexer")):
+    """Both sides' placements for the region-pull fixture's two regions."""
+    worker._component_placements = _mla_placements(
+        layers, worker.block_size * local_ratio
+    )
+    remote_stage(worker, "P").peer_placements = _mla_placements(
+        layers, worker.block_size * remote_ratio, base=0x20_000_000
+    )
+
+
+def _whole_block_descs(worker, ranks=(0,)) -> None:
+    """Lay out the stage's descriptors from the two sides' placements.
+
+    The real preparation, so the ids a request resolves to are the ones a
+    handshake would give it.
+    """
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.prepare import (
+        prepare_exchange,
+    )
+
+    stage = remote_stage(worker, "P")
+    peer = stage.peer_placements
+    stage.prepared = prepare_exchange(
+        local_placements=worker._component_placements,
+        peer_placements=peer,
+        matched=list(worker._component_placements),
+        group_of_layer=worker.kv_cache_config.transfer_group_index_by_layer,
+        local_tensor_parallel_size=1,
+        local_tensor_parallel_rank=0,
+        peer_tensor_parallel_size=len(ranks),
+        device_id=0,
+        receiving=True,
+    )
     stage.xfer_side_handles = stage.xfer_side_handles or {r: 1000 + r for r in ranks}
-    stage.region_num_blocks = stage.region_num_blocks or [100] * len(pair_locals(pairs))
+    stage.region_num_blocks = stage.region_num_blocks or [100] * len(
+        pair_locals(stage.pairs)
+    )
 
 
 @pytest.fixture
@@ -144,6 +241,8 @@ def region_pull_worker():
         remote_physical_blocks_per_logical=2,
     )
     worker.source_ranks = {"P": [(0,), (0,)]}
+    worker.kv_cache_config.transfer_group_index_by_layer  # noqa: B018
+    _region_placements(worker, 1, 2)
     worker._mixed_mem_types = True
     stage.local_descs = _LocalDescs(1, {}, dram_handle=2)
     worker.dst_num_blocks = {"P": 100, "D": 100}
@@ -175,6 +274,8 @@ def test_region_pull_ignores_allocation_padding(
     worker._physical_blocks_per_logical_kv_block = local_ratio
     worker._physical_blocks_per_group = [local_ratio] * 2
     worker._remote_physical_blocks_per_group = {"P": [remote_ratio]}
+    _region_placements(worker, local_ratio, remote_ratio)
+    _whole_block_descs(worker)
     worker.transfer_topo.get_engine_info.return_value = SimpleNamespace(
         remote_tp_size=4,
         remote_dcp_size=1,
@@ -192,7 +293,8 @@ def test_region_pull_ignores_allocation_padding(
     metadata.add_new_req_to_recv(
         request_id="request",
         local_block_ids=local,
-        local_num_computed_blocks=(0, cached, 0),
+        # Indexed by transfer group, like every other per-group list.
+        local_num_computed_blocks=(cached, 0),
         awaiting_kvs=True,
         kv_transfer_params={
             "remote_engine_id": "P",
@@ -206,38 +308,24 @@ def test_region_pull_ignores_allocation_padding(
     meta = metadata.reqs_to_recv["request"]
     worker._read_blocks_for_req("request", meta)
     read = worker._read_blocks_mixed.call_args.kwargs
-    source_start = 10 * remote_ratio
-    # Equal layouts move whole allocated kernel blocks, padding included.
-    # Otherwise `_pair_blocks` clips the transferred range at the last token.
-    valid_pages = cdiv(num_tokens, 64)
-    local_group0_end = (
-        30 * local_ratio + valid_pages
-        if local_ratio != remote_ratio
-        else (30 + local_count) * local_ratio
+    remote = [list(range(10, 10 + remote_count))]
+    local_covered, remote_covered = _positions_read(
+        worker, read, local, remote, {0: cached}
     )
-    local_group1_end = (
-        100 + 40 * local_ratio + valid_pages
-        if local_ratio != remote_ratio
-        else 100 + (40 + local_count) * local_ratio
-    )
-    remote_group0_end = (
-        source_start + valid_pages
-        if local_ratio != remote_ratio
-        else source_start + remote_count * remote_ratio
-    )
-    remote_group1_end = (
-        100 + source_start + valid_pages
-        if local_ratio != remote_ratio
-        else 100 + source_start + remote_count * remote_ratio
-    )
-    assert read["remote_block_descs_ids"].tolist() == (
-        list(range(source_start + cached * local_ratio, remote_group0_end))
-        + list(range(100 + source_start, remote_group1_end))
-    )
-    assert read["local_block_descs_ids"].tolist() == (
-        list(range((30 + cached) * local_ratio, local_group0_end))
-        + list(range(100 + 40 * local_ratio, local_group1_end))
-    )
+    # Both sides name the same tokens, whatever capacity either allocated.
+    assert local_covered == remote_covered
+    host_start = cached * 64 * local_ratio
+    # Every token of the request moves, and nothing before the prefix hit.
+    assert set(range(host_start, num_tokens)) <= local_covered[0]
+    assert min(local_covered[0]) == host_start
+    # The indexer kept no prefix, so it reads from the start.
+    assert set(range(num_tokens)) <= local_covered[1]
+    assert min(local_covered[1]) == 0
+    # Only the last block's padding may come along, never a whole block of it.
+    block = 64 * max(local_ratio, remote_ratio)
+    for covered, start in ((local_covered[0], host_start), (local_covered[1], 0)):
+        assert max(covered) < num_tokens + block
+        assert len(covered) == max(covered) + 1 - start
 
 
 @pytest.mark.cpu_test
@@ -276,7 +364,6 @@ def test_dcp_region_pull(region_pull_worker, num_pages, region_groups):
         else []
     )
     meta = ReqMeta(
-        local,
         local,
         tp_size=8,
         local_num_computed_blocks=(0, 1, 2),
@@ -375,7 +462,6 @@ def test_dcp_pull_reads_replicated_draft_group_from_one_rank(
     local = [list(range(30, 38)), [45, 46, 47]]
     remote_draft = [22, 23] if short_remote_draft else [20, 21, 22, 23]
     meta = ReqMeta(
-        local,
         local,
         tp_size=4,
         local_num_computed_blocks=(0, 0),
