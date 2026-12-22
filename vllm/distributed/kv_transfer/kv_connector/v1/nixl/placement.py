@@ -121,6 +121,19 @@ class ComponentPlacement:
         return self.meta.meta_tensor.nbytes // (self.shards * self.meta.positions)
 
     @property
+    def run(self) -> int:
+        """Positions one descriptor can cover.
+
+        A descriptor names `length * content_bytes` contiguous bytes, so a
+        run may only cross the innermost sequence axis when consecutive
+        positions actually abut. They do not in a token-major layout, where
+        the next position sits a whole row of heads away, nor wherever a
+        page pads between positions: there each position is its own
+        descriptor.
+        """
+        return self.sequence.run if self.sequence.step == self.content_bytes else 1
+
+    @property
     def rows(self) -> int:
         """Sub-arrays a block is split into."""
         return self.sequence.positions // self.sequence.run

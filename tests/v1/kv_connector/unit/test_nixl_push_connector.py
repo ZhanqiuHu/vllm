@@ -443,12 +443,7 @@ class _StubWriterWorker(NixlPushConnectorWorker):
             transfer_group_index_by_layer={"layer.0": 0},
             transfer_groups=(SimpleNamespace(layer_names=("layer.0",)),),
         )
-        w._component_placements = {
-            ("layer.0", ""): SimpleNamespace(
-                positions=1,
-                sequence=SimpleNamespace(run=1),
-            )
-        }
+        w._component_placements = {("layer.0", ""): SimpleNamespace(positions=1, run=1)}
         # Which peer ranks each group is exchanged with; a stub that never
         # handshakes reaches every rank of every group.
         w.source_ranks = {}

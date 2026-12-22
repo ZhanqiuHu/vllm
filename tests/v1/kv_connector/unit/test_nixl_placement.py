@@ -173,3 +173,61 @@ class TestShardExchange:
                 for position in range(shard.start, shard.start + shard.count)
             )
             assert covered == list(range(local))
+
+
+def test_a_run_stops_where_positions_stop_abutting():
+    """A descriptor names contiguous bytes, so a run cannot cross a gap.
+
+    In a token-major page the next position of a head sits a whole row of
+    heads away. Treating the head's positions as one run would name those
+    other heads' bytes, so each position is its own descriptor.
+    """
+    import torch
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.placement import (
+        ComponentPlacement,
+        SequenceAxes,
+    )
+    from vllm.v1.kv_cache_interface import ComponentMeta
+
+    heads, positions, content = 4, 8, 16
+
+    def placement(view, axes):
+        return ComponentPlacement(
+            meta=ComponentMeta("", view),
+            sequence=SequenceAxes(axes),
+            base_addr=0,
+            block_stride=heads * positions * content,
+            num_blocks=4,
+            device_id=0,
+            mem_type="VRAM",
+            row_base_addr=0,
+            row_bytes=heads * positions * content,
+            row_stride=heads * positions * content,
+        )
+
+    head_major = placement(
+        torch.empty((1, heads, positions, content), dtype=torch.int8, device="meta"),
+        ((positions, content),),
+    )
+    token_major = placement(
+        torch.empty(
+            (1, positions, heads, content), dtype=torch.int8, device="meta"
+        ).permute(0, 2, 1, 3),
+        ((positions, heads * content),),
+    )
+
+    # Both describe the same page; only one lays a head's positions end to end.
+    assert head_major.content_bytes == token_major.content_bytes == content
+    assert head_major.run == positions
+    assert token_major.run == 1
+
+    # Whichever way round, every position still resolves to its own bytes.
+    for head in range(heads):
+        for position in range(positions):
+            assert head_major.address(0, position, head) == (
+                head * positions * content + position * content
+            )
+            assert token_major.address(0, position, head) == (
+                position * heads * content + head * content
+            )

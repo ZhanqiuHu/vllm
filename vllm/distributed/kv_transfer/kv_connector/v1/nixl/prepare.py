@@ -177,7 +177,7 @@ def prepare_exchange(
         there = peer_placements[component]
         group = group_of_layer[component[0]]
         shapes = enumerate_alignments(
-            here.positions, here.sequence.run, there.positions, there.sequence.run
+            here.positions, here.run, there.positions, there.run
         )
         exchanges = plan_shard_exchange(
             local_shards_per_rank=here.shards,

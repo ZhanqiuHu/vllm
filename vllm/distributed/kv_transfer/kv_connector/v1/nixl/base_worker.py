@@ -316,9 +316,9 @@ class NixlBaseConnectorWorker:
             return {
                 group_of_layer[layer]: (
                     here.positions,
-                    here.sequence.run,
+                    here.run,
                     here.positions,
-                    here.sequence.run,
+                    here.run,
                 )
                 for (layer, _name), here in self._component_placements.items()
                 if layer in group_of_layer
@@ -331,9 +331,9 @@ class NixlBaseConnectorWorker:
                     group_of_layer[key[0]],
                     (
                         here.positions,
-                        here.sequence.run,
+                        here.run,
                         there.positions,
-                        there.sequence.run,
+                        there.run,
                     ),
                 )
         return shapes
