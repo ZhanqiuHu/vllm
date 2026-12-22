@@ -45,20 +45,20 @@ def paired_positions(
 class TestPositionMap:
     def test_locate_inverts_slot_span(self):
         """Every position a slot spans locates back to that slot."""
-        m = PositionMap(origin=3, stride=2, units=16, count=4)
+        m = PositionMap(origin=3 * 16, stride=2, units=16, count=4)
         for slot in range(m.count):
             for offset, position in enumerate(m.slot_span(slot)):
                 assert m.locate(position) == (slot, offset)
 
     def test_locate_misses_positions_before_origin(self):
         """A prefix cache hit leaves the earlier positions with no slot."""
-        m = PositionMap(origin=2, stride=1, units=16, count=3)
+        m = PositionMap(origin=2 * 16, stride=1, units=16, count=3)
         assert m.locate(31) is None
         assert m.locate(32) == (0, 0)
 
     def test_locate_misses_other_dcp_ranks_blocks(self):
         """Under DCP a rank holds every stride-th block, not a contiguous run."""
-        m = PositionMap(origin=1, stride=4, units=16, count=2)
+        m = PositionMap(origin=1 * 16, stride=4, units=16, count=2)
         assert m.locate(16) == (0, 0)
         assert m.locate(32) is None
         assert m.locate(80) == (1, 0)
@@ -100,7 +100,7 @@ class TestPairingCases:
         Indexing both lists from 0 would pair position 32 with P's block 2
         instead of block 0 — the bug this IR exists to remove.
         """
-        local = PositionMap(origin=2, stride=1, units=16, count=2)
+        local = PositionMap(origin=2 * 16, stride=1, units=16, count=2)
         remote = PositionMap(origin=0, stride=1, units=16, count=4)
         assert paired_positions(local, remote, range(32, 64)) == [
             (p, p) for p in range(32, 64)
@@ -108,15 +108,15 @@ class TestPairingCases:
 
     def test_sliding_window_pairs_the_window_not_the_prefix(self):
         """SWA keeps the in-window tail; the window is an origin, not a case."""
-        local = PositionMap(origin=4, stride=1, units=16, count=2)
-        remote = PositionMap(origin=4, stride=1, units=16, count=2)
+        local = PositionMap(origin=4 * 16, stride=1, units=16, count=2)
+        remote = PositionMap(origin=4 * 16, stride=1, units=16, count=2)
         assert paired_positions(local, remote, range(64, 96)) == [
             (p, p) for p in range(64, 96)
         ]
 
     def test_dcp_rank_pairs_only_its_own_blocks(self):
         """A DCP rank holds every dcp_size-th block; the rest are peers'."""
-        local = PositionMap(origin=1, stride=2, units=16, count=2)
+        local = PositionMap(origin=1 * 16, stride=2, units=16, count=2)
         remote = PositionMap(origin=0, stride=1, units=16, count=4)
         moved = paired_positions(local, remote, range(0, 64))
         assert moved == [(p, p) for p in list(range(16, 32)) + list(range(48, 64))]
@@ -149,8 +149,8 @@ class TestPairingCases:
 
     def test_hetero_block_size_with_prefix_hit(self):
         """The two mechanisms compose without a combined code path."""
-        local = PositionMap(origin=1, stride=1, units=64, count=1)
-        remote = PositionMap(origin=4, stride=1, units=16, count=4)
+        local = PositionMap(origin=1 * 64, stride=1, units=64, count=1)
+        remote = PositionMap(origin=4 * 16, stride=1, units=16, count=4)
         assert paired_positions(local, remote, range(64, 128)) == [
             (p, p) for p in range(64, 128)
         ]
@@ -227,11 +227,13 @@ class TestMatchesTheCodeItReplaces:
             dcp_rank=dcp_rank,
             num_computed_blocks=num_computed,
         )
-        m = PositionMap(
-            origin=dcp_rank + num_computed * dcp_size,
-            stride=dcp_size,
+        m = PositionMap.for_slots(
             units=per_block,
+            dcp_sharded=True,
             count=-(-num_transfer_blocks // per_block),
+            first_block=num_computed,
+            dcp_size=dcp_size,
+            dcp_rank=dcp_rank,
         )
         actual = [
             m.slot_span(slot).start + offset
@@ -310,7 +312,8 @@ class TestBuiltFromSpecDeclarations:
             dcp_size=4,
             dcp_rank=2,
         )
-        assert (m.origin, m.stride) == (2 + 1 * 4, 4)
+        # An origin is a position: block (2 + 1 * 4) of 16 tokens each.
+        assert (m.origin, m.stride) == ((2 + 1 * 4) * spec.num_states, 4)
 
     def test_prefix_hit_without_dcp_shifts_origin_only(self):
         spec = self.attention_spec()
@@ -320,7 +323,7 @@ class TestBuiltFromSpecDeclarations:
             count=2,
             first_block=3,
         )
-        assert (m.origin, m.stride) == (3, 1)
+        assert (m.origin, m.stride) == (3 * spec.num_states, 1)
 
 
 class TestReplacesApplyPrefixCaching:
@@ -426,9 +429,11 @@ class TestRunShapesAreKnownBeforeAnyRequest:
         )
         period = alignment_period(local_positions, peer_positions)
         for first_block in range(3):
+            # Each side starts at a block boundary of its own, which is
+            # what a prefix hit leaves and what the enumeration assumes.
             spans = pair_positions(
-                PositionMap(first_block, 1, local_positions, 8),
-                PositionMap(first_block, 1, peer_positions, 8),
+                PositionMap(first_block * local_positions, 1, local_positions, 8),
+                PositionMap(first_block * peer_positions, 1, peer_positions, 8),
                 range(
                     first_block * max(local_positions, peer_positions),
                     first_block * max(local_positions, peer_positions) + period * 2,

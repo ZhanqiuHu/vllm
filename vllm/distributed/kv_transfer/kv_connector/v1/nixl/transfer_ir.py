@@ -265,16 +265,20 @@ def pair_positions(
 def _next_held(side: PositionMap, position: int, stop: int) -> int | None:
     """The first position at or after `position`, below `stop`, that `side`
     holds. None when it holds none of them."""
-    block = position // side.units
-    if block < side.origin:
+    if not side.count:
+        return None
+    ahead = position - side.origin
+    if ahead < 0:
         candidate = side.start
     else:
-        offset = block - side.origin
-        slot = -(-offset // side.stride)  # ceil
+        # Round up to the start of the next slot this side holds, unless
+        # `position` already sits inside one.
+        slot, within = divmod(ahead, side.stride * side.units)
+        if within >= side.units:
+            slot += 1
         if slot >= side.count:
             return None
-        candidate = (side.origin + slot * side.stride) * side.units
-    candidate = max(candidate, position)
+        candidate = max(position, side.slot_span(slot).start)
     return candidate if candidate < stop else None
 
 
