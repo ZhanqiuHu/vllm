@@ -15,6 +15,7 @@ from collections import defaultdict
 from collections.abc import Collection, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
+from math import gcd
 from typing import TYPE_CHECKING, Any, cast
 
 import msgspec
@@ -440,7 +441,17 @@ class NixlBaseConnectorWorker:
                 # Rule 4: the span is the scheduler's to state. The two
                 # position maps only bound where the bytes may come from;
                 # they do not decide how much of the request is wanted.
-                start, stop = max(start, wanted.start), min(stop, wanted.stop)
+                #
+                # The end is rounded out to the granularity both sides can
+                # address, because run shapes are fixed at handshake: a
+                # block holding any wanted position moves whole, and what
+                # lies past the request is this engine's own padding. A
+                # prompt shorter than a block would otherwise ask for a run
+                # length no descriptor was ever prepared for.
+                grain = gcd(local_positions, peer_positions)
+                start = max(start, wanted.start)
+                length = max(0, wanted.stop - start)
+                stop = min(stop, start + -(-length // grain) * grain)
             span = range(start, stop)
             if stage.prepared is not None and group in stage.prepared.whole_groups:
                 # The block moves whole: one run per paired block.

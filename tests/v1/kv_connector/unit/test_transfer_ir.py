@@ -448,3 +448,50 @@ class TestRunShapesAreKnownBeforeAnyRequest:
 
     def test_a_single_state_has_one_shape(self):
         assert enumerate_alignments(1, 1, 1, 1) == [(0, 0, 1)]
+
+
+class TestSpansStayOnPreparedShapes:
+    """Every run a request asks for must be a shape the handshake prepared.
+
+    The scheduler states a span in tokens, so it can end part way through a
+    block -- a prompt shorter than one does. Descriptors cannot: their
+    shapes are laid out once, before any request. A block holding a wanted
+    position therefore moves whole.
+    """
+
+    @staticmethod
+    def clipped_stop(local, peer, wanted):
+        from math import gcd
+
+        start = max(local.start, peer.start, wanted.start)
+        grain = gcd(local.units, peer.units)
+        length = max(0, wanted.stop - start)
+        return start, min(local.stop, peer.stop, start + -(-length // grain) * grain)
+
+    @pytest.mark.parametrize(
+        "local_units,peer_units,count,wanted_stop",
+        [
+            # A prompt shorter than a block: the block still moves whole.
+            (16, 16, 1, 10),
+            (16, 16, 2, 20),
+            # Heterogeneous block sizes: the span may end on the finer
+            # side's boundary, which both sides can address.
+            (8, 4, 2, 4),
+            (4, 8, 2, 4),
+            # A single state.
+            (1, 1, 1, 1),
+        ],
+    )
+    def test_a_token_span_never_asks_for_an_unprepared_run(
+        self, local_units, peer_units, count, wanted_stop
+    ):
+        local = PositionMap(origin=0, stride=1, units=local_units, count=count)
+        peer = PositionMap(origin=0, stride=1, units=peer_units, count=count)
+        run = min(local_units, peer_units)
+        known = set(enumerate_alignments(local_units, run, peer_units, run))
+        start, stop = self.clipped_stop(local, peer, range(0, wanted_stop))
+        spans = pair_positions(local, peer, range(start, stop))
+        for cut in split_runs(spans, run, run):
+            assert cut.alignment in known
+        # And the whole of what was asked for still moves.
+        assert stop >= min(wanted_stop, local.stop, peer.stop)
