@@ -1375,10 +1375,11 @@ def fake_remote_component_placements(worker, meta, remote_tp_size: int) -> None:
             sub_stride = meta.block_strides[region]
             for name, view in spec.slice_for_tp_transfer(block).items():
                 # A peer at a different TP size holds proportionally fewer
-                # shards of whatever this component splits into.
+                # shards of whatever this component splits into, unless the
+                # test said outright how many heads it holds.
                 here = worker._component_placements.get((layer, name))
                 shards = view.shape[1]
-                if here is not None:
+                if here is not None and layer not in heads:
                     shards = max(
                         1, here.shards * worker.transfer_tp_size // remote_tp_size
                     )

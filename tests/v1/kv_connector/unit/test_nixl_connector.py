@@ -704,6 +704,27 @@ def _remote_dlist(worker, rank: int) -> np.ndarray:
     return expand_strided_descs(worker.nixl_wrapper.dlists[handle])
 
 
+def _halved_positions(worker):
+    """The worker's own placements, with half the bytes in each position.
+
+    Stands in for a peer that advertises the same layers and the same
+    shards, but whose position means something else.
+    """
+    import dataclasses as _dc
+
+    from tests.v1.kv_connector.unit.utils import fake_local_component_placements
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.placement import (
+        serialize_placements,
+    )
+
+    worker._component_placements = {}
+    fake_local_component_placements(worker)
+    return [
+        _dc.replace(p, shape=(*p.shape[:-1], max(1, p.shape[-1] // 2)))
+        for p in serialize_placements(worker._component_placements)
+    ]
+
+
 def _strided_descs(ranges, regions, device_id) -> np.ndarray:
     """`(region, offset, length, _)` runs as the Nx5 descs NIXL is given.
 
@@ -1714,10 +1735,17 @@ class TestNixlHandshake:
         )
         worker.add_remote_agent(meta, remote_tp_size=8)
 
-        mla_ranges, draft_ranges = remote_stage(worker, meta.engine_id).byte_ranges
-        assert mla_ranges == {0: [(0, 0, mla_len)]}
+        per_rank = [
+            _peer_byte_ranges(worker, meta, remote_tp_size=8, peer_rank=rank)
+            for rank in range(8)
+        ]
+        # The latent is replicated, so one rank serves it; the draft's heads
+        # are split, so every rank sends its own.
+        assert [ranges[0] for ranges in per_rank] == [[(0, 0, mla_len)]] + [[]] * 7
         head = draft_len // 8
-        assert draft_ranges == {rank: [(rank * head, 0, head)] for rank in range(8)}
+        assert [ranges[1] for ranges in per_rank] == [
+            [(rank * head, 0, head)] for rank in range(8)
+        ]
 
     @patch(
         "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
@@ -1788,12 +1816,16 @@ class TestNixlHandshake:
         "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
         FakeNixlWrapper,
     )
-    def test_handshake_rejects_wrong_block_len_without_gqa_replication(
+    def test_handshake_rejects_a_peer_holding_something_else(
         self, default_vllm_config, dist_init
     ):
-        """A remote whose blocks hold too few KV heads for its TP size is
-        refused when GQA replication is NOT in effect (32 KV heads, D_TP=4,
-        P_TP=2: head_ratio=4, both sides have >1 head/rank).
+        """A peer whose component does not mean what ours does is refused.
+
+        A block length that disagreed with the peer's head count used to be
+        the way this showed up. A peer now advertises a placement built from
+        its own tensor, so its bytes and its shard count cannot disagree;
+        what two engines can still differ on is what one position of one
+        shard *is*, and that is refused here, before a descriptor exists.
         """
         block_size = maybe_update_block_size(16)
         vllm_config = create_vllm_config(block_size=block_size)
@@ -1849,8 +1881,12 @@ class TestNixlHandshake:
             worker._physical_blocks_per_group = [1]
             layer0 = worker._layer_specs["layer0"]
             assert isinstance(layer0, AttentionSpec)
-            worker._fake_remote_kv_heads = {bad_meta.engine_id: {"layer0": 16}}
-            with pytest.raises(ValueError, match="splits its own shards"):
+            _advertise_one_layer_per_region(worker, bad_meta)
+            # Same heads, same block, half the bytes in a position: the peer
+            # is holding a different thing under the same name.
+            bad_meta.component_placements = _halved_positions(worker)
+
+            with pytest.raises(ValueError, match="bytes per position"):
                 worker.add_remote_agent(bad_meta, remote_tp_size=2)
 
     @pytest.mark.parametrize(
@@ -2545,10 +2581,31 @@ def test_mixed_memory_local_descriptors_split_by_memory_type():
     worker.region_mem_types = ["DRAM", "VRAM"]
     worker.nixl_memory_type = "VRAM"
     # Both regions move whole 10-byte blocks with remote rank 0.
-    worker._group_spec_types = (AttentionSpec,)
+    worker._group_spec_types = (AttentionSpec, AttentionSpec)
+    worker.transfer_tp_size, worker.transfer_tp_rank = 1, 0
+    worker.dcp_size, worker.dcp_rank = 1, 0
+    worker.source_ranks = {}
+    worker.remote_group_ids = {}
+    worker._physical_blocks_per_group = [1, 1]
+    worker.block_size = 1
+    worker.kv_cache_layout = "LBHNC"
+    worker._layer_specs = {
+        name: AttentionSpec(
+            block_size=1, num_kv_heads=1, head_size=10, dtype=torch.int8
+        )
+        for name in ("dram", "vram")
+    }
+    worker.kv_cache_config = SimpleNamespace(
+        transfer_group_index_by_layer={"dram": 0, "vram": 1}
+    )
+    worker._set_region_layers([["dram"], ["vram"]])
+    worker.transfer_topo = MagicMock()
+    worker.transfer_topo.get_engine_info.return_value = SimpleNamespace(
+        remote_tp_size=1, remote_dcp_size=1
+    )
     stage = remote_stage(worker, "P")
+    stage.layers = ["dram", "vram"]
     stage.pairs = region_pairs_by_index(2)
-    stage.byte_ranges = [{0: [(0, 0, 10)]}] * 2
     stage.region_num_blocks = [2, 2]
     worker._remote_block_splits = {}
     worker._local_desc_lists = {}
@@ -2560,7 +2617,14 @@ def test_mixed_memory_local_descriptors_split_by_memory_type():
         block_lens=[10, 10],
         block_strides=[10, 10],
         region_mem_types=["VRAM", "VRAM"],
+        region_members=[["dram"], ["vram"]],
+        region_num_blocks=[2, 2],
+        physical_blocks_per_group=[1, 1],
+        num_blocks=2,
+        block_size=1,
+        kv_cache_layout="LBHNC",
         device_id=0,
+        component_placements=[],
     )
 
     worker._prepare_exchange_with(remote.engine_id, remote, 0, "P-agent", stage)

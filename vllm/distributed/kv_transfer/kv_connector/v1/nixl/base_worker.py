@@ -2180,14 +2180,7 @@ class NixlBaseConnectorWorker:
         # Our own side of the exchange does not depend on which peer rank we
         # are talking to, so it is registered once for the whole stage.
         if stage.local_descs is None and len(prepared.local_descs):
-            stage.local_descs = _LocalDescs(
-                self.nixl_wrapper.prep_xfer_dlist(
-                    "NIXL_INIT_AGENT",
-                    prepared.local_descs,
-                    mem_type=self.region_mem_types[0],
-                ),
-                {},
-            )
+            stage.local_descs = self._register_local_descs(prepared)
         peer_descs = prepared.peer_descs.get(peer_tensor_parallel_rank)
         if peer_descs is not None and len(peer_descs):
             stage.xfer_side_handles[peer_tensor_parallel_rank] = (
@@ -2195,6 +2188,47 @@ class NixlBaseConnectorWorker:
                     peer_agent_name, peer_descs, mem_type=self.nixl_memory_type
                 )
             )
+
+    def _register_local_descs(self, prepared: PreparedExchange) -> _LocalDescs:
+        """Register our side of the exchange with NIXL.
+
+        One list per memory type, because that is what NIXL registers. An
+        engine whose caches all live in one kind of memory has a single
+        list; one holding some of them on the host has two, and each
+        descriptor records which list it landed in and where.
+        """
+        host = prepared.local_host
+        if not self._mixed_mem_types or not host.any():
+            return _LocalDescs(
+                self.nixl_wrapper.prep_xfer_dlist(
+                    "NIXL_INIT_AGENT",
+                    prepared.local_descs,
+                    mem_type="DRAM" if host.all() else self.nixl_memory_type,
+                ),
+                {},
+            )
+        dram_handle = self.nixl_wrapper.prep_xfer_dlist(
+            "NIXL_INIT_AGENT", prepared.local_descs[host], mem_type="DRAM"
+        )
+        handle = self.nixl_wrapper.prep_xfer_dlist(
+            "NIXL_INIT_AGENT",
+            prepared.local_descs[~host],
+            mem_type=self.nixl_memory_type,
+        )
+        # A row covers `count` blocks, so expand to one entry per descriptor
+        # id, which is what a request indexes.
+        blocks = prepared.local_descs[:, 4].astype(np.int64)
+        desc_is_dram = np.repeat(host, blocks)
+        desc_pos = np.empty(desc_is_dram.size, dtype=np.int64)
+        for in_list in (desc_is_dram, ~desc_is_dram):
+            desc_pos[in_list] = np.arange(int(in_list.sum()))
+        return _LocalDescs(
+            handle,
+            {},
+            dram_handle=dram_handle,
+            desc_is_dram=desc_is_dram,
+            desc_pos=desc_pos,
+        )
 
     def _add_remote_stage(
         self,

@@ -61,6 +61,9 @@ class _Run:
     local_blocks: int
     peer_blocks: int
     peer_device: int
+    # Whether our side of this run lives in host memory. NIXL registers one
+    # descriptor list per memory type, so a mixed engine's runs are split.
+    local_host: bool = False
 
     def follows(self, other: _Run) -> bool:
         """Whether this run continues `other` on both sides at once."""
@@ -91,6 +94,7 @@ class _Run:
             self.local_blocks,
             self.peer_blocks,
             self.peer_device,
+            self.local_host,
         )
 
 
@@ -117,6 +121,8 @@ class PreparedExchange:
     """Descriptors laid out for one peer, indexed by that peer's TP rank."""
 
     local_descs: np.ndarray
+    # Per local descriptor row, whether it names host memory.
+    local_host: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.bool_))
     peer_descs: dict[int, np.ndarray] = field(default_factory=dict)
     starts: dict[int, dict[ExchangeKey, tuple[np.ndarray, np.ndarray]]] = field(
         default_factory=dict
@@ -224,6 +230,7 @@ def prepare_exchange(
                             local_blocks=here.num_blocks,
                             peer_blocks=there.num_blocks,
                             peer_device=there.device_id,
+                            local_host=here.mem_type == "DRAM",
                         )
                     )
                 continue
@@ -269,10 +276,12 @@ def prepare_exchange(
                             local_blocks=here.num_blocks,
                             peer_blocks=there.num_blocks,
                             peer_device=there.device_id,
+                            local_host=here.mem_type == "DRAM",
                         )
                     )
 
     local_rows: list[list[int]] = []
+    local_host: list[bool] = []
     peer_rows: dict[int, list[list[int]]] = {}
     starts: dict[int, dict[ExchangeKey, tuple[np.ndarray, np.ndarray]]] = {}
 
@@ -288,11 +297,13 @@ def prepare_exchange(
                 [
                     run.local_addr,
                     run.nbytes,
-                    device_id,
+                    # Host memory has no device ordinal of its own.
+                    0 if run.local_host else device_id,
                     run.local_stride,
                     run.local_blocks,
                 ]
             )
+            local_host.append(run.local_host)
             peer_bucket.append(
                 [
                     run.peer_addr,
@@ -316,6 +327,7 @@ def prepare_exchange(
 
     return PreparedExchange(
         local_descs=rows_to_descs(local_rows),
+        local_host=np.array(local_host, dtype=np.bool_),
         peer_descs={rank: rows_to_descs(rows) for rank, rows in peer_rows.items()},
         starts=starts,
         whole_groups=whole_groups,
