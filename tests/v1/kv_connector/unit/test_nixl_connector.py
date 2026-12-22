@@ -704,6 +704,21 @@ def _remote_dlist(worker, rank: int) -> np.ndarray:
     return expand_strided_descs(worker.nixl_wrapper.dlists[handle])
 
 
+def _strided_descs(ranges, regions, device_id) -> np.ndarray:
+    """`(region, offset, length, _)` runs as the Nx5 descs NIXL is given.
+
+    One row moves `length` bytes every `stride` for `count` blocks, which is
+    what the connector prepares; the tests state the runs and compare.
+    """
+    rows = [
+        [regions[region][0] + offset, length, device_id, *regions[region][2:4]]
+        for region, offset, length, _ in ranges
+    ]
+    return (
+        np.array(rows, dtype=np.uint64) if rows else np.empty((0, 5), dtype=np.uint64)
+    )
+
+
 def _whole_block_descs(worker) -> np.ndarray:
     """The strided descs moving every registered region's blocks whole."""
     regions = list(
@@ -715,8 +730,7 @@ def _whole_block_descs(worker) -> np.ndarray:
         )
     )
     ranges = [(r, 0, length, 1) for r, length in enumerate(worker.block_len_per_layer)]
-    descs, _, _ = worker._byte_range_descs(ranges, regions, worker.device_id)
-    return descs
+    return _strided_descs(ranges, regions, worker.device_id)
 
 
 def _use_mla_spec(worker, layer_name: str, block_len: int) -> None:
@@ -757,8 +771,7 @@ def _block_run_descs(worker) -> tuple[np.ndarray, int]:
             if cur is None or cur != prev + 1:
                 ranges.append((region, start - base, prev + 1 - start, 1))
                 start = cur
-    descs, _, _ = worker._byte_range_descs(ranges, regions, worker.device_id)
-    return descs, len(ranges)
+    return _strided_descs(ranges, regions, worker.device_id), len(ranges)
 
 
 def _peer_byte_ranges(worker, meta, *, remote_tp_size, peer_rank):
