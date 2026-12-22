@@ -3092,7 +3092,13 @@ def _add_prefill_stages(decode, stages):
 
 
 def _pull_page_pairs(
-    decode, stages, local_block_ids, remote_block_ids, *, remote_num_tokens=None
+    decode,
+    stages,
+    local_block_ids,
+    remote_block_ids,
+    *,
+    remote_num_tokens=None,
+    step_range=None,
 ):
     """Pull one request, its blocks given per cache group, from prefill
     `stages` and resolve each READ descriptor pair to `(pp_rank, local page
@@ -3106,6 +3112,7 @@ def _pull_page_pairs(
     metadata.add_new_req_to_recv(
         request_id="req",
         local_block_ids=local_block_ids,
+        step_range=step_range,
         kv_transfer_params={
             "remote_block_ids": remote_block_ids,
             "remote_engine_id": "prefill",
@@ -3512,6 +3519,10 @@ def test_pull_from_hma_pp_stages_pairs_unequal_blocks_after_prefix_hit():
         ([5], [3]),
         ([2, 4, 6], [1, 7]),
         remote_num_tokens=9,
+        # The scheduler states which positions this step wants. Block
+        # counts cannot: D's block holds 8 positions and the uncached
+        # range begins half way into one.
+        step_range={0: range(4, 8)},
     )
     # Pairing is by position, not by block count. Group 0's local block
     # holds 8 positions against the producer's 4 per block, so after the

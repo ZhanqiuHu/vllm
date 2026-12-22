@@ -72,6 +72,7 @@ class NixlBaseConnectorScheduler:
             parallel_config.tensor_parallel_size,
             parallel_config.decode_context_parallel_size,
         )
+        self.dcp_size = parallel_config.decode_context_parallel_size
         self.block_size = vllm_config.cache_config.block_size
         self.engine_id: EngineId = engine_id
         self.kv_cache_config = kv_cache_config
@@ -654,7 +655,10 @@ class NixlBaseConnectorScheduler:
             # Positions, in whatever unit this group counts in.
             per_block = spec.num_states
             total = needed if spec.tokens_per_state > 0 else per_block
-            prefix = cached[group] * per_block if group < len(cached) else 0
+            # A rank's own blocks are every `dcp_size`-th of the request's,
+            # so a prefix of N of them covers N * dcp_size of the request.
+            stride = self.dcp_size if spec.dcp_sharded else 1
+            prefix = cached[group] * per_block * stride if group < len(cached) else 0
             if prefix < total:
                 span[group] = range(prefix, total)
         return span or None

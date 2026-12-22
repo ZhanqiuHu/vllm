@@ -400,19 +400,29 @@ class NixlBaseConnectorWorker:
             )
             local_sharded = can_share and self.dcp_size > 1
             peer_sharded = can_share and peer_info.remote_dcp_size > 1
-            # Where our list sits in the request. Under DCP the scheduler's
-            # prefix count fixes it, because a rank's blocks are interleaved
-            # from the first token. Otherwise the two lists end at the same
-            # token -- we hold only the blocks we still need, the peer holds
-            # the whole sequence -- so the start follows from the lengths.
-            local_map = PositionMap.for_slots(
-                units=local_positions,
-                dcp_sharded=local_sharded,
-                count=len(local_blocks),
-                first_block=computed[group] if group < len(computed) else 0,
-                dcp_size=self.dcp_size,
-                dcp_rank=self.dcp_rank,
-            )
+            # Where our list sits in the request. The scheduler's span says
+            # which positions we allocated for, so its first position is our
+            # first block's -- in positions, which a prefix counted in whole
+            # blocks cannot always express. Without one, fall back to the
+            # prefix count.
+            wanted = (meta.step_range or {}).get(group)
+            if wanted is not None:
+                local_map = PositionMap(
+                    origin=wanted.start
+                    + (self.dcp_rank * local_positions if local_sharded else 0),
+                    stride=self.dcp_size if local_sharded else 1,
+                    units=local_positions,
+                    count=len(local_blocks),
+                )
+            else:
+                local_map = PositionMap.for_slots(
+                    units=local_positions,
+                    dcp_sharded=local_sharded,
+                    count=len(local_blocks),
+                    first_block=computed[group] if group < len(computed) else 0,
+                    dcp_size=self.dcp_size,
+                    dcp_rank=self.dcp_rank,
+                )
             peer_map = PositionMap.for_slots(
                 units=peer_positions,
                 dcp_sharded=peer_sharded,
@@ -426,23 +436,22 @@ class NixlBaseConnectorWorker:
             # descriptor shapes are fixed at handshake, so a run cannot be
             # cut to the token count here. The padding lands in a block this
             # request owns, and `unwritten_pages` clears what no run covered.
-            if meta.step_range is not None and group in meta.step_range:
+            if wanted is not None:
                 # Rule 4: the span is the scheduler's to state. The two
                 # position maps only bound where the bytes may come from;
                 # they do not decide how much of the request is wanted.
-                wanted = meta.step_range[group]
                 start, stop = max(start, wanted.start), min(stop, wanted.stop)
             span = range(start, stop)
             if stage.prepared is not None and group in stage.prepared.whole_groups:
                 # The block moves whole: one run per paired block.
                 local_run = peer_run = local_positions
             paired = pair_positions(local_map, peer_map, span)
-            if meta.step_range is not None and group in meta.step_range:
+            if wanted is not None:
                 # A span the scheduler asked for must arrive entire. Padding
                 # it never asked for may be left unwritten and zeroed; a
                 # position it did ask for cannot be, because nothing else
                 # will ever write it.
-                missing = unwritten_spans(local_map, meta.step_range[group], paired)
+                missing = unwritten_spans(local_map, wanted, paired)
                 if missing:
                     raise RuntimeError(
                         f"cache group {group}: peer rank "
