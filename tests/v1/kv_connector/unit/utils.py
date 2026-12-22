@@ -1534,3 +1534,55 @@ def fake_local_component_placements(worker) -> None:
                     row_stride=stride,
                 )
     worker._component_placements = placements
+
+
+def component_byte_ranges(
+    worker, peer, peer_rank, peer_tensor_parallel_size, *, receiving=True
+):
+    """Per region, the `(local_offset, peer_offset, nbytes)` runs it moves.
+
+    The shape the old `stage.byte_ranges` had, recovered from placements and
+    shard planning so tests can still state what a rank exchanges without
+    the connector carrying a pre-descriptor form.
+    """
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.sharding import (
+        plan_shard_exchange,
+    )
+
+    ranges = []
+    for layer_names in worker.region_members:
+        runs = []
+        for layer in layer_names:
+            for (owner, name), here in worker._component_placements.items():
+                if owner != layer:
+                    continue
+                there = peer.get((owner, name))
+                if there is None:
+                    continue
+                for exchange in plan_shard_exchange(
+                    local_shards_per_rank=here.shards,
+                    local_tensor_parallel_size=worker.transfer_tp_size,
+                    local_tensor_parallel_rank=worker.transfer_tp_rank,
+                    peer_shards_per_rank=there.shards,
+                    peer_tensor_parallel_size=peer_tensor_parallel_size,
+                    receiving=receiving,
+                ):
+                    if exchange.peer_tensor_parallel_rank != peer_rank:
+                        continue
+                    # A row both sides lay out alike moves entire, padding
+                    # included; otherwise only this rank's shards move.
+                    whole = here.identical_to(there) and bool(here.row_bytes)
+                    if whole:
+                        runs.append((0, 0, here.row_bytes))
+                        continue
+                    runs.append(
+                        (
+                            here.address(0, 0, exchange.local_shard.start)
+                            - here.row_base_addr,
+                            there.address(0, 0, exchange.peer_shard.start)
+                            - there.row_base_addr,
+                            exchange.local_shard.count * here.content_bytes,
+                        )
+                    )
+        ranges.append(sorted(runs))
+    return ranges

@@ -220,6 +220,27 @@ def _map(
     return tuple(sorted(ranks))
 
 
+def _peer_byte_ranges(worker, remote_tp_size, peer_rank):
+    """Each region's `(local_offset, peer_offset, nbytes)` runs with a peer."""
+    from tests.v1.kv_connector.unit.utils import (
+        component_byte_ranges,
+        fake_remote_component_placements,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.placement import (
+        deserialize_placements,
+    )
+
+    meta = _remote_meta(worker, remote_tp_size, 4)
+    fake_remote_component_placements(worker, meta, remote_tp_size)
+    return component_byte_ranges(
+        worker,
+        deserialize_placements(meta.component_placements),
+        peer_rank,
+        remote_tp_size,
+        receiving=worker._TRANSFER_MODE == "pull",
+    )
+
+
 _GQA = {"model.layers.0.self_attn": 8}
 _MLA = {"model.layers.0.self_attn": None}
 
@@ -254,9 +275,7 @@ def test_gqa_draft_under_mla_target_reads_its_heads(
     layers = {"model.layers.0.self_attn": None, "draft_model.layers.0": draft_kv_heads}
     worker = _worker(tp_rank, tp_size, layers)
     (source,) = _map(worker, remote_tp_size)
-    mla_ranges, draft_ranges = (
-        ranges[source] for ranges in remote_stage(worker, _ENGINE).byte_ranges
-    )
+    mla_ranges, draft_ranges = _peer_byte_ranges(worker, remote_tp_size, source)
 
     head_bytes = worker.block_len_per_layer[1]
     assert mla_ranges == [(0, 0, worker.block_len_per_layer[0])]
