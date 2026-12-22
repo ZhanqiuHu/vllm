@@ -3,6 +3,7 @@
 """Base scheduler-side logic for the NIXL connector."""
 
 import ipaddress
+import math
 import threading
 import time
 from dataclasses import replace
@@ -652,9 +653,18 @@ class NixlBaseConnectorScheduler:
             spec = next(iter(config.kv_cache_specs.values()), None)
             if spec is None:
                 continue
-            # Positions, in whatever unit this group counts in.
+            # Positions, in whatever unit this group counts in. A spec says
+            # how many tokens one of its states covers: one for attention,
+            # several when the cache compresses them, a fraction when it
+            # stores several per token. A cache whose states do not follow
+            # the tokens at all holds one block's worth however long the
+            # request is.
             per_block = spec.num_states
-            total = needed if spec.tokens_per_state > 0 else per_block
+            total = (
+                math.ceil(needed / spec.tokens_per_state)
+                if spec.tokens_per_state > 0
+                else per_block
+            )
             # A rank's own blocks are every `dcp_size`-th of the request's,
             # so a prefix of N of them covers N * dcp_size of the request.
             stride = self.dcp_size if spec.dcp_sharded else 1
