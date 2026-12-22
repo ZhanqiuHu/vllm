@@ -1595,8 +1595,9 @@ def test_exchange_clipped_blocks_ssm_single_state():
     slots, null placeholders and the previous step's state carry nothing.
     Attention groups pass through untouched."""
     sched = make_nixl_scheduler(has_mamba=True, is_hma_required=True)
-    sched.blocks_per_sw = [0, 0]
-    sched._ssm_spec_blocks = [None, 2]
+    # Group 0 keeps the whole request; group 1 keeps one state block
+    # behind two speculative scratch slots.
+    sched.transfer_windows = [None, (1, 2)]
 
     # Align-mode list: null placeholders, state block, 2 speculative slots.
     clipped = sched.get_exchange_clipped_blocks(([1, 2, 3], [0, 0, 7, 8, 9]))
@@ -1617,7 +1618,8 @@ def test_exchange_clipped_blocks_ssm_single_state():
         [1],
         [7, 8],
     )
-    sched.blocks_per_sw = [2, 0]
+    # A sliding window keeps its last two blocks, with no scratch tail.
+    sched.transfer_windows = [(2, 0), (1, 2)]
     assert sched.get_exchange_clipped_blocks(([1, 2, 3], [7, 8, 9])) == ([2, 3], [7])
 
     # Non-mamba models pass through unchanged.

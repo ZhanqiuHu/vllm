@@ -908,6 +908,7 @@ def make_nixl_scheduler(
         sched.side_channel_host = "localhost"
         sched.side_channel_port = 5555
         sched.blocks_per_sw = []
+        sched.transfer_windows = []
         sched.is_bidirectional_kv_xfer_enabled = False
     return sched
 
@@ -990,6 +991,7 @@ def make_nixl_push_scheduler(
     sched._last_heartbeat_time = 0.0
     sched._new_heartbeat_reqs = set()
     sched.blocks_per_sw = []
+    sched.transfer_windows = []
 
     return sched
 

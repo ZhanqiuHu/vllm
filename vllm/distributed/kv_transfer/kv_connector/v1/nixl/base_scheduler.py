@@ -17,7 +17,6 @@ from vllm import envs
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     BlockIds,
     EngineId,
-    clip_ssm_state_blocks,
     sliding_window_transfer_blocks,
     yield_req_data,
 )
@@ -148,19 +147,23 @@ class NixlBaseConnectorScheduler:
         # Requests tracked since the last heartbeat round, sent right away.
         self._new_heartbeat_reqs: set[tuple[EngineId, ReqId]] = set()
 
-        # Blocks of each transfer group's sliding window (0 if none), used to
-        # clip the local attention window.
-        self.blocks_per_sw = [
-            sliding_window_transfer_blocks(g) for g in kv_cache_config.transfer_groups
-        ]
-
-        # Trailing scratch slots that mamba managers co-allocate per request
-        # for speculative decoding; None for non-SSM groups.
-        self._ssm_spec_blocks = [
-            g.manager_config.params.num_speculative_blocks
+        # Which of a request's blocks each transfer group actually keeps,
+        # as (how many trailing blocks, how many scratch slots sit after
+        # them). A sliding window keeps its last `n`; a recurrent cache
+        # keeps the one running state, behind the scratch slots its manager
+        # co-allocates for speculative decoding. None: the group keeps the
+        # whole request.
+        self.transfer_windows: list[tuple[int, int] | None] = [
+            (window, 0)
+            if (window := sliding_window_transfer_blocks(g))
+            else (1, g.manager_config.params.num_speculative_blocks)
             if isinstance(g.manager_config.params, MambaManager.Params)
             else None
             for g in kv_cache_config.transfer_groups
+        ]
+        # Kept for the sliding-window checks that report in blocks.
+        self.blocks_per_sw = [
+            sliding_window_transfer_blocks(g) for g in kv_cache_config.transfer_groups
         ]
 
         # Threshold to decide whether to compute kv cache locally
@@ -350,19 +353,19 @@ class NixlBaseConnectorScheduler:
         # NOTE (NickLucche) This logic is currently handled at the connector level
         # because offloading connectors might want to receive the whole sequence even
         # for SWA groups. We will abstract this logic once the interface is more stable
-        assert len(block_ids) == len(self.blocks_per_sw), (
+        assert len(block_ids) == len(self.transfer_windows), (
             "Number of KV cache groups must match"
         )
         clipped = []
-        for i, blocks in enumerate(block_ids):
-            if n_sw := self.blocks_per_sw[i]:
-                blocks = blocks[-n_sw:]
-            elif (
-                clip_ssm
-                and blocks
-                and (n_spec_blocks := self._ssm_spec_blocks[i]) is not None
-            ):
-                blocks = clip_ssm_state_blocks(blocks, n_spec_blocks)
+        for blocks, window in zip(block_ids, self.transfer_windows):
+            if window is not None and blocks:
+                keep, scratch = window
+                if scratch and not clip_ssm:
+                    # A per-step list has no scratch tail to step over.
+                    clipped.append(blocks)
+                    continue
+                stop = len(blocks) - min(scratch, len(blocks) - 1)
+                blocks = blocks[max(0, stop - keep) : stop]
             clipped.append(blocks)
         return tuple(clipped)
 
