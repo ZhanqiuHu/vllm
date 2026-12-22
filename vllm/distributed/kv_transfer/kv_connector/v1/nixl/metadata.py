@@ -81,8 +81,13 @@ KV_CHECKSUM_NOTIF_PREFIX = b"KV_CHECKSUM:"
 #      slice_for_tp_transfer views
 #  19: Require transfer_id in kv_transfer_params and PUSH_REG for push mode
 #  20: Push WRITE completion notifs can carry KV checksums
+#  21: Advertise component_placements: where every component of every layer
+#      lives, which is the whole of what a peer needs to plan a transfer
+#      against this engine. A peer that does not send them cannot be
+#      matched, so the version gates the handshake rather than letting it
+#      succeed and find nothing to pair.
 #
-NIXL_CONNECTOR_VERSION: int = 20
+NIXL_CONNECTOR_VERSION: int = 21
 
 
 @dataclass(slots=True)

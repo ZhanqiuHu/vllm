@@ -289,7 +289,6 @@ class NixlBaseConnectorWorker:
     kv_cache_config: "KVCacheConfig"
     region_members: list[list[str]]
     _layer_specs: dict[str, KVCacheSpec]
-    _remote_block_splits: dict[EngineId, int]
     _physical_blocks_per_logical_kv_block: int
     _logical_num_blocks: int
 
@@ -1048,7 +1047,6 @@ class NixlBaseConnectorWorker:
         # Engine -> physical blocks per logical block of each of its cache
         # groups, and how many smaller blocks each of its token blocks moves as.
         self._remote_physical_blocks_per_group: dict[EngineId, list[int]] = {}
-        self._remote_block_splits: dict[EngineId, int] = {}
         self._registered_descs: list[Any] = []
         # Memory type -> (address, length, device, "") ranges to register.
         self._registration_ranges: dict[str, list[tuple[int, int, int, str]]] = {}
@@ -2003,7 +2001,6 @@ class NixlBaseConnectorWorker:
                         (stride, *strides),
                     ) in views.items()
                 }
-        self._remote_block_splits[meta.engine_id] = split
 
     def add_remote_agent(
         self,
@@ -3046,7 +3043,6 @@ class NixlBaseConnectorWorker:
         self.source_ranks.pop(engine_id, None)
         self.remote_group_ids.pop(engine_id, None)
         self._remote_physical_blocks_per_group.pop(engine_id, None)
-        self._remote_block_splits.pop(engine_id, None)
         self._push_senders.pop(engine_id, None)
         if self.transfer_topo is not None:
             self.transfer_topo.unregister_remote_engine(engine_id)
