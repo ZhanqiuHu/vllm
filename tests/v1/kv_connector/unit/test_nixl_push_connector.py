@@ -26,6 +26,7 @@ import threading
 import time
 from collections import defaultdict
 from concurrent.futures import Future
+from types import SimpleNamespace
 from typing import Any, Self
 from unittest.mock import MagicMock, patch
 
@@ -431,6 +432,19 @@ class _StubWriterWorker(NixlPushConnectorWorker):
 
         w._sending_transfers = defaultdict[ReqId, list[TransferHandle]](list)
         w._send_failures = set()
+        # Pairing reads the cache plan and the component placements; a stub
+        # that drives only matching and notification has neither, so give it
+        # a single group of one component whose block is one position.
+        w.kv_cache_config = SimpleNamespace(
+            transfer_group_index_by_layer={"layer.0": 0},
+            transfer_groups=(SimpleNamespace(layer_names=("layer.0",)),),
+        )
+        w._component_placements = {
+            ("layer.0", ""): SimpleNamespace(
+                positions=1,
+                sequence=SimpleNamespace(run=1),
+            )
+        }
         w._sending_transfers_lock = threading.Lock()
         w._push_finished_blocks = {}
         w._push_kv_checksums = {}

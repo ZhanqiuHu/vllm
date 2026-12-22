@@ -321,6 +321,20 @@ class NixlBaseConnectorWorker:
         share a block size and are cut the same way.
         """
         group_of_layer = self.kv_cache_config.transfer_group_index_by_layer
+        if not stage.peer_placements:
+            # A peer that advertised no placements is taken to hold what we
+            # hold. Matching refuses a peer whose declarations differ, so
+            # standing in only happens where there is nothing to compare.
+            return {
+                group_of_layer[layer]: (
+                    here.positions,
+                    here.sequence.run,
+                    here.positions,
+                    here.sequence.run,
+                )
+                for (layer, _name), here in self._component_placements.items()
+                if layer in group_of_layer
+            }
         shapes: dict[int, tuple[int, int, int, int]] = {}
         for key, there in stage.peer_placements.items():
             here = self._component_placements.get(key)
@@ -408,7 +422,7 @@ class NixlBaseConnectorWorker:
                 wanted = meta.step_range[group]
                 start, stop = max(start, wanted.start), min(stop, wanted.stop)
             span = range(start, stop)
-            if group in stage.prepared.whole_groups:
+            if stage.prepared is not None and group in stage.prepared.whole_groups:
                 # The block moves whole: one run per paired block.
                 local_run = peer_run = local_positions
             for run in split_runs(
@@ -499,22 +513,30 @@ class NixlBaseConnectorWorker:
         prefix offset here -- the decoder registered the blocks it wants
         filled, in order.
         """
-        assert stage.prepared is not None
         runs: list[tuple[int, tuple[int, int, int], int, int]] = []
-        exchanges_with = self.source_ranks[stage.engine_id]
+        exchanges_with = self.source_ranks.get(stage.engine_id)
         for group, shape in self._run_shapes_by_group(stage).items():
             if group >= len(local_block_ids) or group >= len(peer_block_ids):
                 continue
-            if peer_tensor_parallel_rank not in exchanges_with[group]:
+            if exchanges_with and peer_tensor_parallel_rank not in exchanges_with[
+                group
+            ]:
                 continue
             mine, theirs = local_block_ids[group], peer_block_ids[group]
             if not len(mine) or not len(theirs):
                 continue
             local_positions, local_run, peer_positions, peer_run = shape
-            local_map = PositionMap(0, 1, local_positions, len(mine))
-            peer_map = PositionMap(0, 1, peer_positions, len(theirs))
-            span = range(min(local_map.stop, peer_map.stop))
-            if group in stage.prepared.whole_groups:
+            # The consumer registered only the blocks it still needs; the
+            # producer holds the whole sequence. The two end at the same
+            # position, so the producer's last blocks are the ones written.
+            behind = len(mine) * local_positions - len(theirs) * peer_positions
+            local_map = PositionMap(max(0, behind), 1, local_positions, len(mine))
+            peer_map = PositionMap(max(0, -behind), 1, peer_positions, len(theirs))
+            span = range(
+                max(local_map.start, peer_map.start),
+                min(local_map.stop, peer_map.stop),
+            )
+            if stage.prepared is not None and group in stage.prepared.whole_groups:
                 # The block moves whole: one run per paired block.
                 local_run = peer_run = local_positions
             import os as _o
