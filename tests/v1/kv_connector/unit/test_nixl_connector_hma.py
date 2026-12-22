@@ -675,7 +675,8 @@ def test_update_state_after_alloc_tracks_cached_blocks_per_group():
     scheduler.is_bidirectional_kv_xfer_enabled = False
     scheduler._is_hma_required = False
     scheduler.kv_cache_config = MagicMock(
-        select_transfer_block_ids=lambda block_ids: block_ids
+        select_transfer_block_ids=lambda block_ids: block_ids,
+        transfer_group_ids=(0, 1),
     )
 
     def cached(block_id):
@@ -846,8 +847,7 @@ def test_sync_device_after_direct_recv_gates(
 @pytest.mark.cpu_test
 @pytest.mark.parametrize(
     "group_spec_types,remote_physical_per_logical,"
-    "local_physical_per_logical,tp_ratio,remote_block_ids,"
-    "expected_remote_block_ids",
+    "local_physical_per_logical,tp_ratio,remote_block_ids",
     [
         pytest.param(
             ("AttentionSpec", "AttentionSpec"),
@@ -855,7 +855,6 @@ def test_sync_device_after_direct_recv_gates(
             2,
             1,
             ([0, 1, 2], [3, 4]),
-            [[0, 1, 2, 3, 4, 5], [6, 7, 8, 9]],
             id="dense_fa_swa",
         ),
         # Nemotron-3-Nano-30B-A3B 4p1d (P_TP=4, D_TP=1):
@@ -868,24 +867,23 @@ def test_sync_device_after_direct_recv_gates(
             66,
             -4,
             ([5, 6], [2]),
-            [list(range(170, 238)), [2]],
             id="mamba_fa_ssm",
         ),
     ],
 )
-def test_read_blocks_for_req_expands_remote_ids(
+def test_read_blocks_for_req_keeps_remote_ids_logical(
     group_spec_types,
     remote_physical_per_logical,
     local_physical_per_logical,
     tp_ratio,
     remote_block_ids,
-    expected_remote_block_ids,
 ):
-    """_read_blocks_for_req must expand remote logical block IDs to kernel
-    block IDs when kernel block size != logical block size.
+    """A request's block lists stay logical, whatever either side's paging.
 
-    The hot path always calls _logical_to_kernel_block_ids with
-    remote_info.remote_physical_blocks_per_logical (model-agnostic).
+    They used to be expanded here into one id per kernel block, so that a
+    peer paging its blocks differently produced a different request. How a
+    block is paged is now part of a component's placement, which the
+    descriptors are laid out from, and no part of the request at all.
     """
     from unittest.mock import MagicMock
 
@@ -975,9 +973,7 @@ def test_read_blocks_for_req_expands_remote_ids(
     worker._read_blocks_for_req("test-req", meta)
 
     assert meta.remote is not None
-    assert meta.remote.block_ids == expected_remote_block_ids, (
-        f"Expected {expected_remote_block_ids}, got {meta.remote.block_ids}"
-    )
+    assert meta.remote.block_ids == remote_block_ids
 
 
 @pytest.mark.cpu_test
