@@ -2144,6 +2144,11 @@ class NixlBaseConnectorWorker:
             ).remote_tp_size,
             device_id=self.device_id,
             receiving=self._TRANSFER_MODE == "pull",
+            peer_decode_context_parallel_size=self.transfer_topo.get_engine_info(
+                engine_id
+            ).remote_dcp_size,
+            local_decode_context_parallel_rank=self.dcp_rank,
+            local_decode_context_parallel_size=self.dcp_size,
         )
         stage.prepared = prepared
         stage.engine_id = engine_id

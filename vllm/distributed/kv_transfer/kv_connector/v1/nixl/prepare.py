@@ -141,6 +141,9 @@ def prepare_exchange(
     peer_tensor_parallel_size: int,
     device_id: int,
     receiving: bool = True,
+    peer_decode_context_parallel_size: int = 1,
+    local_decode_context_parallel_rank: int = 0,
+    local_decode_context_parallel_size: int = 1,
 ) -> PreparedExchange:
     """Lay out every descriptor this worker can need with one peer."""
     # (peer rank, group, run shape) -> the runs that move together.
@@ -175,6 +178,9 @@ def prepare_exchange(
             peer_shards_per_rank=there.shards,
             peer_tensor_parallel_size=peer_tensor_parallel_size,
             receiving=receiving,
+            peer_decode_context_parallel_size=peer_decode_context_parallel_size,
+            local_decode_context_parallel_rank=local_decode_context_parallel_rank,
+            local_decode_context_parallel_size=local_decode_context_parallel_size,
         )
         # A row only moves whole when this rank exchanges all of it with a
         # single peer rank. A component split across peers is moved shard by

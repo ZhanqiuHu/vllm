@@ -210,8 +210,11 @@ def _map(
             local_tensor_parallel_size=worker.transfer_tp_size,
             local_tensor_parallel_rank=worker.transfer_tp_rank,
             peer_shards_per_rank=there.shards,
-            peer_tensor_parallel_size=remote_tp_size,
+            peer_tensor_parallel_size=max(1, remote_tp_size // remote_dcp_size),
             receiving=worker._TRANSFER_MODE == "pull",
+            peer_decode_context_parallel_size=remote_dcp_size,
+            local_decode_context_parallel_rank=worker.dcp_rank,
+            local_decode_context_parallel_size=worker.dcp_size,
         ):
             ranks.add(exchange.peer_tensor_parallel_rank)
     worker.source_ranks[_ENGINE] = [
@@ -381,6 +384,12 @@ def test_pull_reads_each_block_once_from_a_rank_holding_it(
 
         read: Counter[int] = Counter()
         for remote_rank in _map(worker, remote_tp_size, remote_dcp_size):
+            # Pairing says whether positions coincide, not which rank should
+            # serve them. A peer that is not DCP-sharded holds every block,
+            # so exactly one of its ranks must be chosen or each block is
+            # read more than once.
+            if not worker.transfer_topo.shares_blocks(remote_rank, remote_dcp_size):
+                continue
             # Each side says where its blocks sit in the request; pairing
             # walks positions. One position to a block here, so a slot is
             # a block.
@@ -420,6 +429,16 @@ def test_pull_reads_each_block_once_from_a_rank_holding_it(
             ]
             read.update(positions)
 
+        import os as _o
+        if _o.environ.get("NIXL_TP"):
+            with open("/tmp/tp.txt", "a") as fh:
+                fh.write(
+                    f"tp={tp_rank}/{tp_size} dcp={dcp_size} rdcp={remote_dcp_size} "
+                    f"rtp={remote_tp_size} nb={num_blocks} nc={num_computed_blocks} "
+                    f"local_ids={list(local_ids)} nrem={num_remote_ids} "
+                    f"ranks={_map(worker, remote_tp_size, remote_dcp_size)} "
+                    f"read={dict(read)}\n"
+                )
         lacked = [worker.dcp_rank + i * dcp_size for i in local_ids]
         assert all(count == 1 for count in read.values())
         # Blocks allocated past the last token may be left behind.

@@ -45,6 +45,9 @@ def plan_shard_exchange(
     peer_shards_per_rank: int,
     peer_tensor_parallel_size: int,
     receiving: bool = True,
+    peer_decode_context_parallel_size: int = 1,
+    local_decode_context_parallel_rank: int = 0,
+    local_decode_context_parallel_size: int = 1,
 ) -> list[ShardExchange]:
     """Which peer ranks hold our shard of a component, and which slice.
 
@@ -99,11 +102,26 @@ def plan_shard_exchange(
             peer_rank, peer_index = divmod(theirs, peer_pieces_per_rank)
             if peer_rank >= peer_tensor_parallel_size:
                 continue
-            exchanges.append(
-                ShardExchange(
-                    peer_tensor_parallel_rank=peer_rank,
-                    local_shard=Shard(index * piece, piece),
-                    peer_shard=Shard(peer_index * piece, piece),
-                )
+            # Widen across the peer's DCP ranks holding this shard: they
+            # hold different blocks of the request, not copies.
+            shared = gcd(
+                local_decode_context_parallel_size,
+                peer_decode_context_parallel_size,
             )
+            for dcp_rank in range(peer_decode_context_parallel_size):
+                # The peer's ranks are its shard groups times its DCP ranks;
+                # those sharing our blocks each hold a different part of the
+                # request, so all of them are read.
+                if (dcp_rank - local_decode_context_parallel_rank) % shared:
+                    continue
+                exchanges.append(
+                    ShardExchange(
+                        peer_tensor_parallel_rank=(
+                            peer_rank * peer_decode_context_parallel_size
+                            + dcp_rank
+                        ),
+                        local_shard=Shard(index * piece, piece),
+                        peer_shard=Shard(peer_index * piece, piece),
+                    )
+                )
     return exchanges
