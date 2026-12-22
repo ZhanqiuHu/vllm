@@ -14,7 +14,6 @@ import pytest
 import torch
 
 from tests.v1.attention.utils import MockMambaBuilder
-from tests.v1.core.utils import uniform_spec
 from tests.v1.kv_connector.unit.utils import (
     KVCacheGroupSpec,
 )
@@ -773,33 +772,37 @@ def test_pair_blocks_matches_global_dcp_positions(
     expected_local,
     expected_remote,
 ):
-    """With DCP, blocks pair by their position in the request, past the
-    blocks the local prefix cache holds."""
-    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.worker import (
-        NixlConnectorWorker,
+    """Two DCP ranks exchange only the blocks holding the same positions.
+
+    Each side's stripe is a `PositionMap`; one block is one position here,
+    so the pairing is over block lists directly.
+    """
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.transfer_ir import (
+        PositionMap,
+        pair_positions,
+        paired_slots,
     )
 
-    worker = object.__new__(NixlConnectorWorker)
-    worker.dcp_size, worker.dcp_rank = local_dcp_size, local_dcp_rank
-    worker._physical_blocks_per_group = [1]
-    worker._remote_physical_blocks_per_group = {"remote": [1]}
-    worker.transfer_topo = MagicMock()
-    worker.transfer_topo.block_size_ratio.return_value = 1
-    worker.transfer_topo.get_engine_info.return_value.remote_dcp_size = remote_dcp_size
-
-    actual_local, actual_remote, _ = worker._pair_blocks(
-        "remote",
-        remote_rank,
-        0,
-        local_ids,
-        0,
-        remote_ids,
-        num_computed_blocks=local_num_computed_blocks,
+    local = PositionMap.for_slots(
+        units=1,
+        dcp_sharded=local_dcp_size > 1,
+        count=len(local_ids),
+        first_block=local_num_computed_blocks,
+        dcp_size=local_dcp_size,
+        dcp_rank=local_dcp_rank,
     )
+    remote = PositionMap.for_slots(
+        units=1,
+        dcp_sharded=remote_dcp_size > 1,
+        count=len(remote_ids),
+        dcp_size=remote_dcp_size,
+        dcp_rank=remote_rank % remote_dcp_size,
+    )
+    span = range(max(local.start, remote.start), min(local.stop, remote.stop))
+    local_slots, remote_slots = paired_slots(pair_positions(local, remote, span))
 
-    assert actual_local == expected_local
-    assert actual_remote == expected_remote
-    assert len(actual_local) == len(actual_remote)
+    assert [local_ids[i] for i in local_slots] == expected_local
+    assert [remote_ids[i] for i in remote_slots] == expected_remote
 
 
 @pytest.mark.cpu_test
@@ -976,272 +979,125 @@ def test_read_blocks_for_req_keeps_remote_ids_logical(
     assert meta.remote.block_ids == remote_block_ids
 
 
-@pytest.mark.cpu_test
-@pytest.mark.parametrize(
-    "local_physical_per_logical,remote_physical_per_logical,"
-    "local_block_ids,remote_block_ids,"
-    "expected_local,expected_remote",
-    [
-        # 10 kernel blocks of data, local has more logical blocks.
-        # remote physical_per_logical=10 → 1 logical → 10 kernel blocks
-        # local  physical_per_logical=6  → 2 logical → 12 kernel blocks
-        # Trim local from 12 to 10.
-        pytest.param(
-            6,
-            10,
-            [list(range(12)), [42]],
-            [list(range(10)), [42]],
-            [list(range(10)), [42]],
-            [list(range(10)), [42]],
-            id="align_local6_remote10",
-        ),
-        # 10 kernel blocks of data, remote has more logical blocks.
-        # remote physical_per_logical=6  → 2 logical → 12 kernel blocks
-        # local  physical_per_logical=10 → 1 logical → 10 kernel blocks
-        # Trim remote from 12 to 10.
-        pytest.param(
-            10,
-            6,
-            [list(range(10)), [42]],
-            [list(range(12)), [42]],
-            [list(range(10)), [42]],
-            [list(range(10)), [42]],
-            id="align_local10_remote6",
-        ),
-    ],
-)
-def test_apply_prefix_caching_mamba_hybrid(
-    local_physical_per_logical,
-    remote_physical_per_logical,
-    local_block_ids,
-    remote_block_ids,
-    expected_local,
-    expected_remote,
+def _paired_block_ids(
+    local_ids, remote_ids, *, local_positions, peer_positions, first_block=0
 ):
-    """_apply_prefix_caching front-trims FA groups to
-    min(local, remote) for Mamba hybrid models with heterogeneous TP.
+    """Which of each side's blocks pair, given what a block holds on each.
+
+    One entry per pair, so a block spanning two of the other side's appears
+    twice -- that is one descriptor each.
+
+    The whole of block pairing, for any two engines: two position maps and
+    their intersection. A prefix hit is `first_block`; a differing block
+    size is `positions`; a state is `positions == 1`.
     """
-    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.worker import (
-        NixlConnectorWorker,
-    )
-    from vllm.v1.kv_cache_interface import MambaSpec
-
-    worker = object.__new__(NixlConnectorWorker)
-    worker._has_mamba = True
-    worker._physical_blocks_per_logical_kv_block = local_physical_per_logical
-    worker._group_spec_types = (AttentionSpec, MambaSpec)
-    worker.kv_cache_config = make_kv_cache_config(block_size=16, mamba_enabled=True)
-
-    aligned_local, aligned_remote = worker._apply_prefix_caching(
-        local_block_ids,
-        remote_block_ids,
-        local_physical_per_logical,
-        remote_physical_per_logical,
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.transfer_ir import (
+        PositionMap,
+        pair_positions,
+        paired_slots,
     )
 
-    assert aligned_local == expected_local, (
-        f"Expected local {expected_local}, got {aligned_local}"
+    local = PositionMap(
+        origin=first_block * local_positions,
+        stride=1,
+        units=local_positions,
+        count=len(local_ids),
     )
-    assert aligned_remote == expected_remote, (
-        f"Expected remote {expected_remote}, got {aligned_remote}"
+    remote = PositionMap(
+        origin=0, stride=1, units=peer_positions, count=len(remote_ids)
     )
+    span = range(max(local.start, remote.start), min(local.stop, remote.stop))
+    local_slots, remote_slots = paired_slots(pair_positions(local, remote, span))
+    return [local_ids[i] for i in local_slots], [remote_ids[i] for i in remote_slots]
 
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize(
-    "local_physical_per_logical,remote_physical_per_logical,"
-    "local_block_ids,remote_block_ids,"
-    "expected_local,expected_remote",
+    "local_positions,peer_positions,local_ids,remote_ids,expected",
     [
-        # SSM prefix caching: remote has 3 placeholder + 1 real block,
-        # local has only the 1 real block. FA blocks are equal (no trim).
-        pytest.param(
-            10,
-            10,
-            [list(range(10)), [42]],
-            [list(range(10)), [40, 41, 42, 43]],
-            [list(range(10)), [42]],
-            [list(range(10)), [43]],
-            id="ssm_prefix_trim_only",
-        ),
-        # FA partial prefix cache hit with homogeneous TP: local has 4 FA
-        # blocks (prefix cached), remote has full 10. SSM equal (no trim).
-        pytest.param(
-            10,
-            10,
-            [list(range(6, 10)), [42]],
-            [list(range(10)), [42]],
-            [list(range(6, 10)), [42]],
-            [list(range(6, 10)), [42]],
-            id="fa_prefix_hit_homo_tp",
-        ),
-        # Both: FA partial prefix hit + SSM placeholder trim.
-        # local FA=[6..9] (4 blocks, prefix cached), remote FA=[0..9]
-        # local SSM=[99], remote SSM=[10, 20, 99] (2 placeholders + real)
-        pytest.param(
-            10,
-            10,
-            [[6, 7, 8, 9], [99]],
-            [list(range(10)), [10, 20, 99]],
-            [[6, 7, 8, 9], [99]],
-            [[6, 7, 8, 9], [99]],
-            id="fa_prefix_hit_and_ssm_trim",
-        ),
+        # Our blocks hold 6 positions, the peer's 10. Both sides' first
+        # block holds position 0, so the pairing walks positions, not an
+        # index: our two blocks both take from the peer's one.
+        pytest.param(6, 10, [0, 1], [0], ([0, 1], [0, 0]), id="ours_finer"),
+        # The same the other way round.
+        pytest.param(10, 6, [0], [0, 1], ([0, 0], [0, 1]), id="theirs_finer"),
+        # One state per block: the peer holds the same single state.
+        pytest.param(1, 1, [42], [42], ([42], [42]), id="one_state"),
     ],
 )
-def test_apply_prefix_caching_ssm_prefix_cache_hit(
-    local_physical_per_logical,
-    remote_physical_per_logical,
-    local_block_ids,
-    remote_block_ids,
-    expected_local,
-    expected_remote,
+def test_blocks_pair_by_position_not_by_index(
+    local_positions, peer_positions, local_ids, remote_ids, expected
 ):
-    """_apply_prefix_caching end-trims SSM remote blocks to match the single
-    local block (placeholders dropped) and end-trims FA remote blocks on
-    partial prefix cache hits when physical_per_logical matches.
-    """
-    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.worker import (
-        NixlConnectorWorker,
-    )
-    from vllm.v1.kv_cache_interface import MambaSpec
-
-    worker = object.__new__(NixlConnectorWorker)
-    worker._has_mamba = True
-    worker._physical_blocks_per_logical_kv_block = local_physical_per_logical
-    worker._group_spec_types = (AttentionSpec, MambaSpec)
-    worker.kv_cache_config = make_kv_cache_config(block_size=16, mamba_enabled=True)
-
-    aligned_local, aligned_remote = worker._apply_prefix_caching(
-        local_block_ids,
-        remote_block_ids,
-        local_physical_per_logical,
-        remote_physical_per_logical,
-    )
-
-    assert aligned_local == expected_local, (
-        f"Expected local {expected_local}, got {aligned_local}"
-    )
-    assert aligned_remote == expected_remote, (
-        f"Expected remote {expected_remote}, got {aligned_remote}"
-    )
-
-
-@pytest.mark.cpu_test
-def test_apply_prefix_caching_ssm_unpairable_slots_rejected():
-    """Local SSM slots can only exceed the remote ones by the position D
-    recomputes itself. A larger excess means the lists aren't
-    position-aligned: fail loudly rather than transfer into wrong slots."""
-    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.worker import (
-        NixlConnectorWorker,
-    )
-    from vllm.v1.kv_cache_interface import MambaSpec
-
-    worker = object.__new__(NixlConnectorWorker)
-    worker._has_mamba = True
-    worker._physical_blocks_per_logical_kv_block = 10
-    worker._group_spec_types = (AttentionSpec, MambaSpec)
-    worker.kv_cache_config = make_kv_cache_config(block_size=16, mamba_enabled=True)
-
-    with pytest.raises(AssertionError, match="unpairable SSM state slots"):
-        worker._apply_prefix_caching(
-            [list(range(10)), [4, 5, 6, 7]], [list(range(10)), [8, 9]], 10, 10
-        )
-
-
-@pytest.mark.cpu_test
-@pytest.mark.parametrize(
-    "local_physical_per_logical,remote_physical_per_logical,"
-    "remote_fa_blocks,local_fa_blocks,ssm_blocks,"
-    "correct_remote_fa,correct_local_fa",
-    [
-        # 10 kernel blocks of data (640 tokens).
-        # remote physical_per_logical=10 → 1 logical → 10 kernel [0..9]
-        # local  physical_per_logical=6  → 2 logical → 12 kernel [0..11]
-        # 1st local logical block cached → suffix [6..11]
-        # Correct: transfer only uncached suffix tokens (384-639)
-        #   = remote [6,7,8,9] → local [6,7,8,9].
-        # Actual (front-trim): remote[:6]=[0..5] → local [6..11]. Wrong.
-        pytest.param(
-            6,
-            10,
-            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
-            [6, 7, 8, 9, 10, 11],
-            [42],
-            [6, 7, 8, 9],
-            [6, 7, 8, 9],
-            id="local6_remote10_fail",
-        ),
-        # 15 kernel blocks of data (960 tokens).
-        # remote physical_per_logical=6  → 3 logical → 18 kernel [0..17]
-        # local  physical_per_logical=10 → 2 logical → 20 kernel [0..19]
-        # 1st local logical block cached → suffix [10..19]
-        # Correct: transfer only uncached suffix tokens (640-959)
-        #   = remote [10,11,12,13,14] → local [10,11,12,13,14].
-        # Actual (front-trim): remote[:10]=[0..9] → local [10..19]. Wrong.
-        pytest.param(
-            10,
-            6,
-            list(range(18)),
-            list(range(10, 20)),
-            [42],
-            [10, 11, 12, 13, 14],
-            [10, 11, 12, 13, 14],
-            id="local10_remote6_fail",
-        ),
-    ],
-)
-def test_mismatched_physical_per_logical_fails_with_prefix_caching(
-    local_physical_per_logical,
-    remote_physical_per_logical,
-    remote_fa_blocks,
-    local_fa_blocks,
-    ssm_blocks,
-    correct_remote_fa,
-    correct_local_fa,
-):
-    """Demonstrate that _apply_prefix_caching front-trims ([:N])
-    in the Mamba hybrid path, which fails when prefix caching produces
-    suffix-only local blocks.
-
-    Prefix caching operates at logical block granularity. When a logical
-    block is cached locally, the decode side only allocates kernel blocks
-    for the uncached suffix. The front-trim pairs remote prefix blocks
-    with local suffix slots — a silent data corruption.
-    """
-    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.worker import (
-        NixlConnectorWorker,
-    )
-
-    worker = object.__new__(NixlConnectorWorker)
-    worker._physical_blocks_per_logical_kv_block = local_physical_per_logical
-    worker.kv_cache_config = make_kv_cache_config(
-        block_size=16,
-        mamba_enabled=True,
-    )
-    worker._has_mamba = True
-    worker._group_spec_types = tuple(
-        type(uniform_spec(g)) for g in worker.kv_cache_config.kv_cache_groups
-    )
-
-    local_block_ids = (local_fa_blocks, ssm_blocks)
-    remote_block_ids = (remote_fa_blocks, ssm_blocks)
-
-    aligned_local, aligned_remote = worker._apply_prefix_caching(
-        local_block_ids,
-        remote_block_ids,
-        local_physical_per_logical,
-        remote_physical_per_logical,
-    )
-
+    """Two engines paging a request differently still pair by position."""
     assert (
-        aligned_remote[0] != correct_remote_fa or aligned_local[0] != correct_local_fa
-    ), (
-        f"Prefix caching with mismatched physical_per_logical should not "
-        f"produce correct transfer ids: "
-        f"remote={aligned_remote[0]}, local={aligned_local[0]}, "
-        f"correct_remote={correct_remote_fa}, correct_local={correct_local_fa}"
+        _paired_block_ids(
+            local_ids,
+            remote_ids,
+            local_positions=local_positions,
+            peer_positions=peer_positions,
+        )
+        == expected
     )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "local_positions,peer_positions,first_block,local_ids,remote_ids,expected",
+    [
+        # Homogeneous paging, four of ten blocks still needed: the peer's
+        # matching four are the ones read.
+        pytest.param(
+            10,
+            10,
+            6,
+            [6, 7, 8, 9],
+            list(range(10)),
+            ([6, 7, 8, 9], [6, 7, 8, 9]),
+            id="homogeneous",
+        ),
+        # Our blocks hold 6 positions and the peer's 10, with our first
+        # logical block cached. The suffix is what moves: positions 6..12
+        # of ours are the peer's blocks 0 and 1.
+        #
+        # Pairing block *lists* instead trimmed the peer's list to ours and
+        # zipped, handing its prefix blocks to our suffix slots -- a silent
+        # corruption this pairing cannot express.
+        pytest.param(
+            6, 10, 1, [1], list(range(2)), ([1, 1], [0, 1]), id="ours_finer_after_hit"
+        ),
+        # And the other way round.
+        pytest.param(
+            10, 6, 1, [1], list(range(3)), ([1, 1], [1, 2]), id="theirs_finer_after_hit"
+        ),
+    ],
+)
+def test_a_prefix_hit_moves_the_suffix(
+    local_positions, peer_positions, first_block, local_ids, remote_ids, expected
+):
+    """A locally cached prefix shifts where our list starts, nothing else."""
+    assert (
+        _paired_block_ids(
+            local_ids,
+            remote_ids,
+            local_positions=local_positions,
+            peer_positions=peer_positions,
+            first_block=first_block,
+        )
+        == expected
+    )
+
+
+@pytest.mark.cpu_test
+def test_peer_slots_we_hold_no_position_for_are_not_paired():
+    """A peer may hold slots we have no position for; they do not move.
+
+    A recurrent cache's list carries placeholder slots the producer never
+    wrote. They sit past the positions we hold, so the intersection leaves
+    them out rather than writing them into one of our states.
+    """
+    assert _paired_block_ids(
+        [99], [10, 20, 99], local_positions=1, peer_positions=1
+    ) == ([99], [10])
 
 
 @pytest.mark.parametrize("model_name, sw_size", [("google/gemma-3-1b-it", 512)])
