@@ -332,6 +332,12 @@ class ReqMeta:
     # Worker-only, per-group range of the remote-sized sub-blocks of each local
     # group a pull covers. None derives it from the block counts.
     covered_sub_blocks: list[range] | None = None
+    # The positions of the request each cache group must receive, as the
+    # scheduler computed them: what is needed, less what this rank already
+    # holds. The worker consumes this; it does not reconstruct a span from
+    # block-list lengths, which is one of the authorities that used to
+    # disagree.
+    step_range: dict[int, range] | None = None
     # Blocks of this request that pairing did not write, per cache group.
     # Transfers are quantized to the granularity prepared at handshake, so
     # a span can stop short of a block the scheduler allocated; those bytes
@@ -401,6 +407,7 @@ class NixlConnectorMetadata(KVConnectorMetadata):
         kv_transfer_params: dict[str, Any],
         local_num_computed_blocks: tuple[int, ...] = (),
         awaiting_kvs: bool = False,
+        step_range: dict[int, range] | None = None,
     ):
         req = self._add_new_req(
             local_block_ids,
@@ -420,4 +427,5 @@ class NixlConnectorMetadata(KVConnectorMetadata):
                 "remote_registration_generation", 0
             ),
         )
+        req.step_range = step_range
         self.reqs_to_recv[request_id] = req

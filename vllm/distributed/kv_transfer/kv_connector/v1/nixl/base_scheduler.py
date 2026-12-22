@@ -629,6 +629,36 @@ class NixlBaseConnectorScheduler:
                 # Therefore, only pop if `not is_partial`.
                 self._reqs_need_save.pop(req_id)
 
+    def _transfer_span(
+        self, request: "Request", cached: tuple[int, ...]
+    ) -> dict[int, range] | None:
+        """Positions of the request each cache group must receive.
+
+        What the producer holds, less what this rank already has. The
+        worker consumes this and does not reconstruct it: deriving a span
+        from block-list lengths is only correct when both sides cut the
+        sequence the same way, which is exactly what heterogeneous block
+        sizes break.
+        """
+        params = request.kv_transfer_params or {}
+        produced = params.get("remote_num_tokens") or 0
+        if produced <= 0:
+            return None
+        needed = min(produced, request.num_prompt_tokens)
+        groups = self.kv_cache_config.transfer_groups
+        span: dict[int, range] = {}
+        for group, config in enumerate(groups):
+            spec = next(iter(config.kv_cache_specs.values()), None)
+            if spec is None:
+                continue
+            # Positions, in whatever unit this group counts in.
+            per_block = spec.num_states
+            total = needed if spec.tokens_per_state > 0 else per_block
+            prefix = cached[group] * per_block if group < len(cached) else 0
+            if prefix < total:
+                span[group] = range(prefix, total)
+        return span or None
+
     def build_connector_meta(
         self,
         scheduler_output: SchedulerOutput,
@@ -649,6 +679,7 @@ class NixlBaseConnectorScheduler:
                 kv_transfer_params=req.kv_transfer_params,
                 local_num_computed_blocks=cached,
                 awaiting_kvs=awaiting_kvs,
+                step_range=self._transfer_span(req, cached),
             )
 
         if self.use_host_buffer:

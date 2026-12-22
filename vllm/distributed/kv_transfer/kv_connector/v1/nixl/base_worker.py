@@ -398,6 +398,12 @@ class NixlBaseConnectorWorker:
             # position is a token, that bounds the span directly.
             stop = min(local_map.stop, peer_map.stop)
             start = max(local_map.start, peer_map.start)
+            if meta.step_range is not None and group in meta.step_range:
+                # Rule 4: the span is the scheduler's to state. The two
+                # position maps only bound where the bytes may come from;
+                # they do not decide how much of the request is wanted.
+                wanted = meta.step_range[group]
+                start, stop = max(start, wanted.start), min(stop, wanted.stop)
             span = range(start, stop)
             if group in stage.prepared.whole_groups:
                 # The block moves whole: one run per paired block.
